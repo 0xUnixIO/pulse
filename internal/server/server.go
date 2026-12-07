@@ -690,6 +690,8 @@ func Run() error {
 			http.NotFound(w, r)
 			return
 		}
+		// 上传只允许图片扩展名；再禁止浏览器嗅探，伪装成图片的 HTML 不会被当作页面执行。
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		http.ServeFile(w, r, filepath.Join(uploadsDir, name))
 	})
 
@@ -1237,9 +1239,6 @@ func Run() error {
 	// Public portal API (no admin auth, uses sub_token)
 	serverapi.RegisterPortalAPI(mux, userStore, store, inboundStore, outboundStore, settingsStore, db.PlanStore(), annStore, ticketStore, db.PortalSessionStore(), uploadsDir, nodeAPI.Dial, applyOpts)
 
-	// 节点自注册（公开，仅用于节点上报 BaseURL；mTLS 客户端证书已由 enrollment 流程取代）
-	serverapi.RegisterNodeRegisterAPI(mux, store, nodeAPI2.EvictClient)
-
 	// SPA catch-all: must be registered last
 	mux.Handle("/", spaHandler)
 
@@ -1294,6 +1293,23 @@ func Run() error {
 	}
 
 	err = g.Wait()
+
+	// 关闭顺序：HTTP/gRPC 已停（不再接收新的 push 帧）→ 停调度器并等在跑的那一轮结束
+	// → 把缓冲中已 ack 的流量最后落一次库 → 返回后由 defer 关库。
+	// 预算：HTTP 优雅关闭 ≤5s + 等任务 ≤4s + 落库 ≤5s，在 systemd TimeoutStopSec 之内。
+	cancelScheduler()
+	if !scheduler.Wait(4 * time.Second) {
+		log.Printf("shutdown: 后台任务 4s 内未退出，直接进行最终落库")
+	}
+	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 5*time.Second)
+	flushRes, flushErr := jobs.FlushPushedUsage(flushCtx, userStore, store, inboundStore, applyOpts, outboundStore, usageBuf)
+	cancelFlush()
+	if flushErr != nil || len(flushRes.Errors) > 0 {
+		log.Printf("shutdown: 最终流量落库失败: err=%v errors=%v", flushErr, flushRes.Errors)
+	} else {
+		log.Printf("shutdown: 最终流量落库完成（%d 个节点）", flushRes.NodesSynced)
+	}
+
 	if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 		return err
 	}

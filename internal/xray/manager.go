@@ -74,6 +74,10 @@ const maxSourceIPsPerUser = 256
 // maxAccessLogBuf access log ring buffer 上限，超出后丢弃最旧的条目。
 const maxAccessLogBuf = 5000
 
+// maxSessionMeta 是会话元数据（协议、出站 IP）缓存的容量。它们只需活到 access log
+// 被取走（30s 一次、最多 maxAccessLogBuf 条），这里留足余量。
+const maxSessionMeta = 32768
+
 // ErrNotRunning xray 未运行时的错误，满足 errors.Is(err, coremanager.ErrNotRunning)。
 var ErrNotRunning = fmt.Errorf("xray is not running: %w", coremanager.ErrNotRunning)
 
@@ -103,19 +107,16 @@ type Manager struct {
 	subscribers map[int64]chan string
 	nextSubID   int64
 
-	// activeSessions 通过解析日志行维护活跃连接状态：sessionID → 复合用户名（user@@@tag）。
-	// 仅在 mu 下访问（appendLogLocked 和 Usage 均持有 mu）。
-	activeSessions map[string]string
-
 	// sessionSourceIPs 通过解析 xray access log 追踪每用户的源 IP 集合：
 	// compositeUser（user@@@tag） → IP 集合。仅在 mu 下访问。
 	// Usage(reset=true) 时快照并清空，相当于"最近一个采集周期内见到的 IP"。
 	sessionSourceIPs map[string]map[string]struct{}
 
 	// sessionProtocol 记录每个会话的入站协议类型（vless/trojan/ss2022/anytls）。
-	sessionProtocol map[string]string
 	// sessionRemoteIP 记录每个会话出站后的真实目标 IP（从 proxy/freedom: connection opened 解析）。
-	sessionRemoteIP map[string]string
+	// 两者只供 access log 关联使用，容量固定（见 fifoMap），不会随运行时间增长。
+	sessionProtocol *fifoMap
+	sessionRemoteIP *fifoMap
 	// lastDispatcherSID 记录最近一次 app/dispatcher 行对应的 session ID，
 	// 用于将 access log 行（无 session ID 前缀）与会话信息关联。
 	lastDispatcherSID string
@@ -153,10 +154,9 @@ func NewManager(configFile string) *Manager {
 		accessLogBuf:     newRing[coremanager.AccessLogEntry](maxAccessLogBuf),
 		configFile:       configFile,
 		subscribers:      make(map[int64]chan string),
-		activeSessions:   make(map[string]string),
 		sessionSourceIPs: make(map[string]map[string]struct{}),
-		sessionProtocol:  make(map[string]string),
-		sessionRemoteIP:  make(map[string]string),
+		sessionProtocol:  newFIFOMap(maxSessionMeta),
+		sessionRemoteIP:  newFIFOMap(maxSessionMeta),
 	}
 }
 
@@ -238,8 +238,8 @@ func (m *Manager) startLocked(config string) error {
 
 	// 接管 xray-core 的全局 log handler：同时写 stdout（保留 journald）和面板缓冲区。
 	// 必须在 mu.Unlock() 之后注册，避免 handler 回调时与 mu 产生死锁。
-	// 缓冲要够大：满了 handler 会丢行，丢掉的「connection ends」会让 activeSessions 永久残留，
-	// 丢掉的 access log 行则直接少记。连接突发时 256 行很快就满。
+	// 缓冲要够大：满了 handler 会丢行，丢掉的 access log 行直接少记（设备数、审计）。
+	// 连接突发时 256 行很快就满。
 	logCh := make(chan string, logCaptureBuf)
 	xrayCommonLog.RegisterHandler(newXrayLogHandler(logCh))
 	go m.runLogCapture(logCh, stopCh)
@@ -284,10 +284,9 @@ func (m *Manager) stop(dropConns bool) error {
 	stopCh := m.samplerStop
 	m.samplerStop = nil
 	configFile := m.configFile
-	m.activeSessions = make(map[string]string)
 	m.sessionSourceIPs = make(map[string]map[string]struct{})
-	m.sessionProtocol = make(map[string]string)
-	m.sessionRemoteIP = make(map[string]string)
+	m.sessionProtocol = newFIFOMap(maxSessionMeta)
+	m.sessionRemoteIP = newFIFOMap(maxSessionMeta)
 	m.lastDispatcherSID = ""
 	m.accessLogBuf.reset()
 	m.appendLogLocked("xray stopping")
@@ -455,15 +454,8 @@ func (m *Manager) Usage(reset bool) coremanager.UsageStats {
 	result.DownloadSpeed = m.nodeDownBps
 	m.speedMu.RUnlock()
 
-	// 从活跃会话 map 聚合每用户连接数（基于日志解析，xray 无 Clash API）
-	// 按 compositeUser 统计，避免多 inbound 用户被 jobs.SyncUsage 重复累加。
 	m.mu.Lock()
 	cfg := m.lastConfig
-	userConnCount := make(map[string]int, len(m.activeSessions))
-	for _, compositeUser := range m.activeSessions {
-		userConnCount[compositeUser]++
-	}
-	totalActiveSessions := len(m.activeSessions)
 
 	// 快照源 IP 并按需清空（reset=true 时清空，模拟滑动窗口语义）
 	userSourceIPs := make(map[string]map[string]struct{}, len(m.sessionSourceIPs))
@@ -478,6 +470,16 @@ func (m *Manager) Usage(reset bool) coremanager.UsageStats {
 		m.sessionSourceIPs = make(map[string]map[string]struct{})
 	}
 	m.mu.Unlock()
+
+	// 每用户连接数取自 xray 的 conntrack：入站 worker 建连时登记、连接结束时 defer 注销，
+	// 鉴权后由 dispatcher 绑定用户，生命周期可靠且覆盖所有协议。原先靠解析 AnyTLS 日志
+	// 维护会话 map，而正常关闭的连接不打日志，map 只增不减（节点 5 周涨到 400+ MB）。
+	// 按 compositeUser 统计，避免多 inbound 用户被 jobs.SyncUsage 重复累加。
+	composite := make([]string, len(result.Users))
+	for i := range result.Users {
+		composite[i] = result.Users[i].User
+	}
+	userConnCount, totalActiveSessions := activeConnsByUser(composite)
 
 	// 将连接数、源 IP、设备数写入对应用户
 	for i := range result.Users {
@@ -728,20 +730,20 @@ func (m *Manager) parseSessionLog(line string) {
 	// 协议类型：从 inbound 首行推断
 	switch {
 	case strings.Contains(rest, " proxy/vless/inbound:"):
-		m.sessionProtocol[sessionID] = "vless"
+		m.sessionProtocol.set(strings.Clone(sessionID), "vless")
 	case strings.Contains(rest, " proxy/trojan:") && strings.Contains(rest, "received request"):
-		m.sessionProtocol[sessionID] = "trojan"
+		m.sessionProtocol.set(strings.Clone(sessionID), "trojan")
 	case strings.Contains(rest, " proxy/shadowsocks_2022:"):
-		m.sessionProtocol[sessionID] = "ss2022"
+		m.sessionProtocol.set(strings.Clone(sessionID), "ss2022")
 	case strings.Contains(rest, " proxy/shadowsocks:"):
-		m.sessionProtocol[sessionID] = "shadowsocks"
+		m.sessionProtocol.set(strings.Clone(sessionID), "shadowsocks")
 	case strings.Contains(rest, " proxy/hysteria:") || strings.Contains(rest, " proxy/hysteria/"):
-		m.sessionProtocol[sessionID] = "hysteria"
+		m.sessionProtocol.set(strings.Clone(sessionID), "hysteria")
 	}
 
 	// dispatcher 行：记录最近的 session ID，供 access log 行关联
 	if strings.Contains(rest, " app/dispatcher:") {
-		m.lastDispatcherSID = sessionID
+		m.lastDispatcherSID = strings.Clone(sessionID)
 	}
 
 	// proxy/freedom: connection opened → 提取远端真实 IP
@@ -754,30 +756,22 @@ func (m *Manager) parseSessionLog(line string) {
 				remoteHost = remoteAddr
 			}
 			if remoteHost != "" {
-				m.sessionRemoteIP[sessionID] = remoteHost
+				m.sessionRemoteIP.set(strings.Clone(sessionID), strings.Clone(remoteHost))
 			}
 		}
 	}
 
-	// AnyTLS：tunnelling 日志包含复合用户名
-	if idx := strings.Index(rest, " tunnelling to "); idx >= 0 {
-		prefix := "anytls: "
-		if pi := strings.LastIndex(rest[:idx], prefix); pi >= 0 {
-			compositeUser := strings.TrimSpace(rest[pi+len(prefix) : idx])
-			if compositeUser != "" {
-				m.activeSessions[sessionID] = compositeUser
-			}
-		}
-		m.sessionProtocol[sessionID] = "anytls"
+	// AnyTLS：tunnelling 日志标识协议（连接数由 conntrack 统计，见 Usage）
+	if strings.Contains(rest, " tunnelling to ") && strings.Contains(rest, "anytls: ") {
+		m.sessionProtocol.set(strings.Clone(sessionID), "anytls")
 		return
 	}
 
-	// 连接结束（正常或异常），清理 session 相关 map
-	// xray 在连接结束时输出 "connection ends" 或 "failed to process outbound traffic"
+	// xray 只在连接出错结束时打印这两类日志，正常关闭没有信号；这里只是提前释放，
+	// 容量上限由 fifoMap 保证。
 	if strings.Contains(rest, "connection ends") || strings.Contains(rest, "failed to process outbound traffic") {
-		delete(m.activeSessions, sessionID)
-		delete(m.sessionProtocol, sessionID)
-		delete(m.sessionRemoteIP, sessionID)
+		m.sessionProtocol.del(sessionID)
+		m.sessionRemoteIP.del(sessionID)
 	}
 }
 
@@ -812,11 +806,14 @@ func (m *Manager) parseAccessLog(line string) {
 		return
 	}
 
-	if m.sessionSourceIPs[compositeUser] == nil {
-		m.sessionSourceIPs[compositeUser] = make(map[string]struct{})
+	// key 复制出来：子串会让整行日志一直留在内存里，直到下一次 Usage(reset) 清空。
+	ips := m.sessionSourceIPs[compositeUser]
+	if ips == nil {
+		ips = make(map[string]struct{})
+		m.sessionSourceIPs[strings.Clone(compositeUser)] = ips
 	}
-	if len(m.sessionSourceIPs[compositeUser]) < maxSourceIPsPerUser {
-		m.sessionSourceIPs[compositeUser][host] = struct{}{}
+	if len(ips) < maxSourceIPsPerUser {
+		ips[strings.Clone(host)] = struct{}{}
 	}
 
 	// 提取目标地址和路由标签
@@ -862,13 +859,31 @@ func (m *Manager) parseAccessLog(line string) {
 		SourcePort:  srcPort,
 		Destination: dest,
 		RouteTag:    routeTag,
-		Protocol:    m.sessionProtocol[m.lastDispatcherSID],
+		Protocol:    m.sessionProtocolOf(m.lastDispatcherSID),
 		User:        user,
 		InboundTag:  inboundTag,
 		SessionID:   m.lastDispatcherSID,
 		Time:        time.Now(),
 	}
 	m.accessLogBuf.push(entry)
+}
+
+func (m *Manager) sessionProtocolOf(sid string) string {
+	p, _ := m.sessionProtocol.get(sid)
+	return p
+}
+
+// activeConnsByUser 从 xray conntrack 读取各复合用户的活跃入站连接数及其总和。
+func activeConnsByUser(compositeUsers []string) (map[string]int, int) {
+	counts := make(map[string]int, len(compositeUsers))
+	total := 0
+	for _, u := range compositeUsers {
+		if n := conntrack.CountByUser(u); n > 0 {
+			counts[u] = n
+			total += n
+		}
+	}
+	return counts, total
 }
 
 // DrainAccessLogs 取走并清空 access log 缓冲区，同时填充 RemoteIP（从 sessionRemoteIP 关联）。
@@ -881,7 +896,7 @@ func (m *Manager) DrainAccessLogs() []coremanager.AccessLogEntry {
 	out := m.accessLogBuf.snapshot()
 	for i := range out {
 		if sid := out[i].SessionID; sid != "" {
-			if remoteIP, ok := m.sessionRemoteIP[sid]; ok {
+			if remoteIP, ok := m.sessionRemoteIP.get(sid); ok {
 				out[i].RemoteIP = remoteIP
 			}
 		}

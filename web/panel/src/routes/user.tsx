@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
-import { marked } from "marked";
+import { renderMarkdown } from "@/lib/markdown";
 import { getTheme, toggleTheme, type Theme } from "@/lib/theme";
 import MDEditor, { commands } from "@uiw/react-md-editor";
 import { useParams } from "@tanstack/react-router";
@@ -1473,7 +1473,7 @@ function TicketsSection({ token, onRepliedCount }: { token: string; onRepliedCou
                       </div>
                       <div
                         className="prose prose-sm max-w-none dark:prose-invert [&_img]:max-w-full [&_img]:max-h-48 [&_img]:rounded [&_img]:object-contain"
-                        dangerouslySetInnerHTML={{ __html: marked.parse(m.content) as string }}
+                        dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
                       />
                     </div>
                   </div>
@@ -1547,12 +1547,7 @@ function AnnouncementCard({ ann, defaultOpen = false }: {
   defaultOpen?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  const html = useMemo(() => {
-    const renderer = new marked.Renderer();
-    renderer.link = ({ href, title, text }) =>
-      `<a href="${href}" target="_blank" rel="noopener noreferrer"${title ? ` title="${title}"` : ""}>${text}</a>`;
-    return marked.parse(ann.content || "", { renderer }) as string;
-  }, [ann.content]);
+  const html = useMemo(() => renderMarkdown(ann.content), [ann.content]);
   return (
     <Card className={ann.enabled ? "border-amber-500/30 bg-amber-500/5" : ""}>
       <CardHeader

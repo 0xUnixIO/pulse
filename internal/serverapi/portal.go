@@ -50,11 +50,13 @@ type portalAPI struct {
 	uploadsDir    string
 	dial          jobs.NodeDialer
 	applyOpts     jobs.ApplyOptions
+	loginLimit    *loginLimiter
 }
 
 // RegisterPortalAPI registers public user-portal endpoints (no admin auth).
 func RegisterPortalAPI(mux *http.ServeMux, us users.Store, ns nodes.Store, ibs inbounds.InboundStore, obs outbounds.Store, settings SettingsGetter, planStore plans.Store, annStore announcements.Store, ticketStore tickets.Store, sesStore PortalSessionStore, uploadsDir string, dial jobs.NodeDialer, applyOpts jobs.ApplyOptions) {
-	a := &portalAPI{users: us, nodes: ns, inbounds: ibs, outbounds: obs, settings: settings, plans: planStore, announcements: annStore, tickets: ticketStore, sessions: sesStore, uploadsDir: uploadsDir, dial: dial, applyOpts: applyOpts}
+	a := &portalAPI{users: us, nodes: ns, inbounds: ibs, outbounds: obs, settings: settings, plans: planStore, announcements: annStore, tickets: ticketStore, sessions: sesStore, uploadsDir: uploadsDir, dial: dial, applyOpts: applyOpts,
+		loginLimit: newLoginLimiter(userLoginMaxFailures, userLoginWindow, userLoginLock)}
 	mux.HandleFunc("GET /v1/portal/", a.handlePortal)
 	mux.HandleFunc("POST /v1/portal/", a.handlePortalPost)
 	// 账号密码登录端点（独立于 sub_token 路由）：返回 sub_token，前端跳转到 /user/:token。
@@ -82,6 +84,13 @@ func (a *portalAPI) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := time.Now()
+	if a.loginLimit.locked(req.Username, now) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too many failed attempts, try again later"})
+		return
+	}
+	// GetPasswordByUsername 不返回管理员账号：管理员只能走 /v1/auth/login（有独立的失败锁定），
+	// 否则这里就成了一个不限次数爆破管理员密码的入口。
 	_, hash, subToken, err := a.users.GetPasswordByUsername(req.Username)
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid credentials"})
@@ -92,9 +101,11 @@ func (a *portalAPI) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
+		a.loginLimit.fail(req.Username, now)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid credentials"})
 		return
 	}
+	a.loginLimit.reset(req.Username)
 	if subToken == "" {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "user has no sub_token"})
 		return

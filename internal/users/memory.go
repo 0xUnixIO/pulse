@@ -162,7 +162,7 @@ func (s *MemoryStore) GetPasswordByUsername(username string) (string, string, st
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, u := range s.users {
-		if u.Username == username {
+		if u.Username == username && !u.IsAdmin {
 			return u.ID, u.Password, u.SubToken, nil
 		}
 	}

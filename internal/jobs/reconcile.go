@@ -148,9 +148,7 @@ func ReconcileNodeConfigs(
 		result.NodesChecked++
 
 		// 一次读取同时得到期望 hash 和阶段 3 要断开的用户，避免每节点重复读两遍。
-		mu.Lock()
-		st, err := loadNodeDesiredState(chk.node.ID, userStore, ibStore)
-		mu.Unlock()
+		st, err := loadNodeDesiredStateLocked(chk.node.ID, userStore, ibStore)
 		if err != nil {
 			result.Errors = append(result.Errors, chk.node.ID+": expected hash: "+err.Error())
 			continue

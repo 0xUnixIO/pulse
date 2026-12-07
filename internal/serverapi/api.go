@@ -812,11 +812,6 @@ func (a *API) evictClient(nodeID string) {
 	a.clientCache.Delete(nodeID)
 }
 
-// EvictClient 导出给外部调用（如 node-register 接口更新 BaseURL 后使缓存失效）。
-func (a *API) EvictClient(nodeID string) {
-	a.clientCache.Delete(nodeID)
-}
-
 // Dial 根据节点 ID 返回 RPC 客户端，可用于 jobs.NodeDialer。
 func (a *API) Dial(nodeID string) (*nodes.Client, error) {
 	return a.clientFor(nodeID)

@@ -8,6 +8,8 @@ pidfile="/run/${RC_SVCNAME}.pid"
 directory="/var/lib/pulse"
 output_log="/var/log/${RC_SVCNAME}.log"
 error_log="/var/log/${RC_SVCNAME}.log"
+# 关闭时要把缓冲中的流量落库，给足时间再 KILL（默认只等 5 秒）。
+retry="TERM/30/KILL/5"
 
 depend() {
 	need net
