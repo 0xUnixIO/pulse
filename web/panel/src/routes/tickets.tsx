@@ -13,10 +13,8 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { api } from "@/lib/api";
 import { useAuthErrorHandler } from "@/hooks/useAuthErrorHandler";
 import { getToken } from "@/lib/auth";
-import { marked } from "marked";
+import { renderMarkdown } from "@/lib/markdown";
 import MDEditor, { commands } from "@uiw/react-md-editor";
-
-marked.setOptions({ breaks: true });
 
 interface Ticket {
   id: string;
@@ -301,7 +299,7 @@ export default function TicketsPage() {
                     </div>
                     <div
                       className="prose prose-sm max-w-none dark:prose-invert [&_img]:max-w-full [&_img]:max-h-48 [&_img]:rounded [&_img]:object-contain"
-                      dangerouslySetInnerHTML={{ __html: marked.parse(m.content) as string }}
+                      dangerouslySetInnerHTML={{ __html: renderMarkdown(m.content) }}
                     />
                   </div>
                 </div>

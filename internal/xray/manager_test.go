@@ -3,9 +3,11 @@ package xray
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"testing"
 
 	"github.com/0xUnixIO/Xray-core/app/stats/command"
+	"github.com/0xUnixIO/Xray-core/common/conntrack"
 
 	"pulse/internal/coremanager"
 )
@@ -139,54 +141,109 @@ func TestParseSessionLog_AccessLog_MultipleUsers(t *testing.T) {
 	}
 }
 
-func TestParseSessionLog_SessionTracking(t *testing.T) {
+func TestParseSessionLog_SessionMeta(t *testing.T) {
 	m := NewManager("")
 	m.mu.Lock()
-	// 开启会话
-	m.parseSessionLog("[Info] [42] proxy/anytls: anytls: alice@vless-in tunnelling to tcp:example.com:443")
-	m.parseSessionLog("[Info] [43] proxy/anytls: anytls: bob@vless-in tunnelling to tcp:example.com:443")
-	m.mu.Unlock()
-
-	m.mu.Lock()
-	if len(m.activeSessions) != 2 {
-		t.Fatalf("expected 2 sessions, got %d", len(m.activeSessions))
-	}
-
-	// 关闭一个会话
-	m.parseSessionLog("[Info] [42] app/proxyman/outbound: failed to process outbound traffic")
-	m.mu.Unlock()
-
-	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.activeSessions) != 1 {
-		t.Fatalf("expected 1 session after close, got %d", len(m.activeSessions))
+	m.parseSessionLog("[Info] [42] proxy/anytls: anytls: alice@vless-in tunnelling to tcp:example.com:443")
+	m.parseSessionLog("[Info] [43] proxy/vless/inbound: firstLen = 100")
+	m.parseSessionLog("[Info] [43] proxy/freedom: connection opened to tcp:example.com:443, local endpoint 10.0.0.2:5000, remote endpoint 93.184.216.34:443")
+
+	if p, _ := m.sessionProtocol.get("42"); p != "anytls" {
+		t.Errorf("session 42 protocol=%q want anytls", p)
 	}
-	if m.activeSessions["43"] != "bob@vless-in" {
-		t.Errorf("unexpected remaining session: %v", m.activeSessions)
+	if p, _ := m.sessionProtocol.get("43"); p != "vless" {
+		t.Errorf("session 43 protocol=%q want vless", p)
+	}
+	if ip, _ := m.sessionRemoteIP.get("43"); ip != "93.184.216.34" {
+		t.Errorf("session 43 remote=%q", ip)
+	}
+
+	// 出错结束的连接提前释放。
+	m.parseSessionLog("[Info] [43] app/proxyman/outbound: failed to process outbound traffic")
+	if _, ok := m.sessionProtocol.get("43"); ok {
+		t.Error("session 43 should be released after its end log")
+	}
+	if _, ok := m.sessionRemoteIP.get("43"); ok {
+		t.Error("session 43 remote IP should be released after its end log")
 	}
 }
 
-func TestParseSessionLog_ConnectionsPerCompositeUser(t *testing.T) {
+// 回归：正常关闭的连接不打任何结束日志，会话元数据曾只增不减（节点 5 周 433 MB）。
+func TestParseSessionLog_MetaBoundedWithoutEndLogs(t *testing.T) {
 	m := NewManager("")
 	m.mu.Lock()
-	// alice has 2 vless connections and 1 trojan connection
-	m.parseSessionLog("[Info] [10] proxy/anytls: anytls: alice@vless-in tunnelling to tcp:a.com:443")
-	m.parseSessionLog("[Info] [11] proxy/anytls: anytls: alice@vless-in tunnelling to tcp:b.com:443")
-	m.parseSessionLog("[Info] [12] proxy/anytls: anytls: alice@trojan-in tunnelling to tcp:c.com:443")
-	m.mu.Unlock()
-
-	// Count connections per composite user (not per real user)
-	m.mu.Lock()
 	defer m.mu.Unlock()
-	connCount := make(map[string]int)
-	for _, compositeUser := range m.activeSessions {
-		connCount[compositeUser]++
+	for i := 0; i < maxSessionMeta*3; i++ {
+		sid := strconv.Itoa(1_000_000 + i)
+		m.parseSessionLog("[Info] [" + sid + "] proxy/anytls: anytls: alice@any-in tunnelling to tcp:example.com:443")
+		m.parseSessionLog("[Info] [" + sid + "] proxy/freedom: connection opened to tcp:example.com:443, local endpoint 10.0.0.2:5000, remote endpoint 93.184.216.34:443")
 	}
-	if connCount["alice@vless-in"] != 2 {
-		t.Errorf("alice@vless-in: want 2 connections, got %d", connCount["alice@vless-in"])
+	if n := m.sessionProtocol.len(); n > maxSessionMeta {
+		t.Fatalf("sessionProtocol=%d entries, cap %d", n, maxSessionMeta)
 	}
-	if connCount["alice@trojan-in"] != 1 {
-		t.Errorf("alice@trojan-in: want 1 connection, got %d", connCount["alice@trojan-in"])
+	if n := m.sessionRemoteIP.len(); n > maxSessionMeta {
+		t.Fatalf("sessionRemoteIP=%d entries, cap %d", n, maxSessionMeta)
+	}
+	// 最近的会话仍可查到（access log 关联只需要最近的会话）。
+	last := strconv.Itoa(1_000_000 + maxSessionMeta*3 - 1)
+	if p, _ := m.sessionProtocol.get(last); p != "anytls" {
+		t.Fatalf("most recent session lost: %q", p)
+	}
+}
+
+// 连接数来自 conntrack：随连接结束自动减少，且按复合用户（user@tag）区分。
+func TestActiveConnsByUser(t *testing.T) {
+	const base = 3_900_000_000 // 远离真实 session ID，避免与同进程其他测试冲突
+	reg := func(sid uint32, email string) {
+		conntrack.Register(sid, nil, nil)
+		conntrack.BindUser(sid, email)
+	}
+	reg(base+1, "alice@vless-in")
+	reg(base+2, "alice@vless-in")
+	reg(base+3, "alice@trojan-in")
+	conntrack.Register(base+4, nil, nil) // 尚未鉴权、未绑定用户的连接不计入
+	defer func() {
+		for i := uint32(1); i <= 4; i++ {
+			conntrack.Unregister(base + i)
+		}
+	}()
+
+	counts, total := activeConnsByUser([]string{"alice@vless-in", "alice@trojan-in", "bob@vless-in"})
+	if counts["alice@vless-in"] != 2 || counts["alice@trojan-in"] != 1 || counts["bob@vless-in"] != 0 || total != 3 {
+		t.Fatalf("counts=%v total=%d", counts, total)
+	}
+
+	conntrack.Unregister(base + 1) // 连接结束
+	counts, total = activeConnsByUser([]string{"alice@vless-in", "alice@trojan-in"})
+	if counts["alice@vless-in"] != 1 || total != 2 {
+		t.Fatalf("after close: counts=%v total=%d", counts, total)
+	}
+}
+
+func TestFIFOMap(t *testing.T) {
+	f := newFIFOMap(3)
+	f.set("a", "1")
+	f.set("b", "2")
+	f.set("c", "3")
+	f.set("a", "1b") // 更新不改变淘汰顺序
+	f.set("d", "4")  // 淘汰最早插入的 a
+	if _, ok := f.get("a"); ok {
+		t.Error("a should be evicted")
+	}
+	for k, want := range map[string]string{"b": "2", "c": "3", "d": "4"} {
+		if v, _ := f.get(k); v != want {
+			t.Errorf("%s=%q want %q", k, v, want)
+		}
+	}
+	f.del("c")
+	f.set("e", "5") // 淘汰 b（c 已删，槽位照常轮转）
+	f.set("g", "6") // 覆盖 c 的空槽位
+	if f.len() != 3 {
+		t.Fatalf("len=%d want 3", f.len())
+	}
+	if _, ok := f.get("b"); ok {
+		t.Error("b should be evicted")
 	}
 }
 
@@ -265,8 +322,8 @@ func TestParseSessionLog_NonLogLines(t *testing.T) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.activeSessions) != 0 {
-		t.Errorf("expected no sessions, got %v", m.activeSessions)
+	if m.sessionProtocol.len() != 0 || m.sessionRemoteIP.len() != 0 {
+		t.Errorf("expected no session meta, got %d/%d", m.sessionProtocol.len(), m.sessionRemoteIP.len())
 	}
 	if len(m.sessionSourceIPs) != 0 {
 		t.Errorf("expected no IPs, got %v", m.sessionSourceIPs)

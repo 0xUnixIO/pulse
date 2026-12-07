@@ -58,7 +58,21 @@ func serve(w http.ResponseWriter, r *http.Request, src io.Reader) {
 	io.Copy(gz, src)
 }
 
+// contentSecurityPolicy 只收紧脚本执行：禁内联脚本、内联事件处理器和 javascript:
+// 链接，这是 XSS 落地的必经之路。connect/img/style 不限制——面板会从浏览器直连
+// globalping、cloudflare-dns，公告和工单里也可能引用外部图片。
+const contentSecurityPolicy = "script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+
+func setSecurityHeaders(h http.Header) {
+	h.Set("Content-Security-Policy", contentSecurityPolicy)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w.Header())
+
 	// Clean URL path
 	p := path.Clean(r.URL.Path)
 	if p == "." {

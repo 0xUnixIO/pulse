@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -82,6 +83,28 @@ func WithUserLock(fn func()) {
 	mu.Lock()
 	defer mu.Unlock()
 	fn()
+}
+
+// lockUsers 获取 mu 并返回幂等的解锁函数。调用方既在临界区末尾显式解锁，
+// 也 defer 一次兜底：临界区内 panic 时锁照样释放。scheduler 会 recover job 的
+// panic，若锁不释放，之后每一轮计费都会永久阻塞在这里，比进程崩溃更难发现。
+func lockUsers() (unlock func()) {
+	mu.Lock()
+	var once sync.Once
+	return func() { once.Do(mu.Unlock) }
+}
+
+// errFlushOnly 由 FlushPushedUsage 的拨号器返回：只把 push 缓冲里已 ack 的帧落库，
+// 不拉取、不下发、不记录节点可用性（关闭时 gRPC 已停，所有节点都会显示离线）。
+var errFlushOnly = errors.New("jobs: flush only, node RPC disabled")
+
+// FlushPushedUsage 在进程退出前把 push 缓冲中已 ack 的流量最后落一次库。
+//
+// 节点收到 ack 就删除本地帧，缓冲里的数据此时只存在于 server 内存：不落库就退出，
+// 每次重启/升级都会丢掉所有节点最近一个同步周期（约 30s）的流量。
+func FlushPushedUsage(ctx context.Context, store users.Store, nodeStore nodes.Store, ibStore inbounds.InboundStore, applyOpts ApplyOptions, outboundStore outbounds.Store, usageBuf *nodes.UsageBuffer) (SyncUsageResult, error) {
+	noRPC := func(string) (*nodes.Client, error) { return nil, errFlushOnly }
+	return SyncUsageWith(ctx, store, nodeStore, ibStore, noRPC, applyOpts, outboundStore, usageBuf)
 }
 
 // nodeFailCount 记录每个节点的连续失败次数，用于告警防抖。
@@ -179,7 +202,9 @@ func SyncUsageWith(ctx context.Context, store users.Store, nodeStore nodes.Store
 					return
 				}
 				if usageBuf.HasRecentPush(n.ID, now, pushSilenceFallbackAfter) {
-					fetched[idx] = nodeFetch{node: n, pushIdle: true}
+					// 本轮无新帧不拉取流量；client 仅供本轮有用户状态翻转时补全下发。
+					c, dialErr := dial(n.ID)
+					fetched[idx] = nodeFetch{node: n, client: c, pushIdle: true, dialErr: dialErr}
 					return
 				}
 			}
@@ -217,7 +242,8 @@ func SyncUsageWith(ctx context.Context, store users.Store, nodeStore nodes.Store
 	// 超过半数节点同时失败，视为控制面网络抖动，不触发单节点告警。
 	massOutage := totalNodes > 1 && failedCount*2 > totalNodes
 
-	mu.Lock()
+	unlock := lockUsers()
+	defer unlock()
 	date := now.Format("2006-01-02")
 	// changedUsers: userID → 新的 EffectiveEnabled 状态（true=启用，false=禁用）
 	// 跨节点补全时用于判断该走 AddUser 还是 RemoveUser。
@@ -238,19 +264,23 @@ func SyncUsageWith(ctx context.Context, store users.Store, nodeStore nodes.Store
 
 	for i := range fetched {
 		fr := &fetched[i]
-		// context 被取消（server 正在关闭）时跳过记录，避免把所有节点同时标记为离线
-		if ctx.Err() != nil {
-			break
-		}
 		if fr.pushIdle {
 			continue
 		}
-		// 记录本次可用性快照（无论节点是否正常，都写入一条记录）
-		online := fr.dialErr == nil && fr.usageErr == nil
-		running := online && (fr.usage.Running || fr.usage.Available)
-		_ = nodeStore.RecordNodeUptime(fr.node.ID, online, running)
+		// 正在关闭（ctx 取消）或只做最终落库时：拉取失败是关闭本身造成的，不记离线、
+		// 不告警；但已到手的流量必须照常记账——push 帧已 ack，跳过就永久丢失。
+		closing := ctx.Err() != nil || errors.Is(fr.dialErr, errFlushOnly)
+		if closing && !fr.hasUsage {
+			continue
+		}
+		if !closing {
+			// 记录本次可用性快照（无论节点是否正常，都写入一条记录）
+			online := fr.dialErr == nil && fr.usageErr == nil
+			running := online && (fr.usage.Running || fr.usage.Available)
+			_ = nodeStore.RecordNodeUptime(fr.node.ID, online, running)
+		}
 
-		if fr.dialErr != nil {
+		if fr.dialErr != nil && !closing {
 			result.Errors = append(result.Errors, fr.node.ID+": "+fr.dialErr.Error())
 			if !fr.hasUsage {
 				if !massOutage && nodeOfflineAlert(fr.node.ID) {
@@ -499,9 +529,9 @@ func SyncUsageWith(ctx context.Context, store users.Store, nodeStore nodes.Store
 		}
 	}
 
-	mu.Unlock()
+	unlock()
 
-	// 补全跨节点状态变化漏网的节点（lock 外，无 DB 查询）。
+	// 补全跨节点状态变化漏网的节点（lock 外）。
 	//
 	// 两类场景需要补全：
 	// 1. 顺序处理竞态：节点 A 写库后节点 B 读到的 prevEnabled 已是变更后的值，
@@ -516,20 +546,30 @@ func SyncUsageWith(ctx context.Context, store users.Store, nodeStore nodes.Store
 			pendingSet[p.node.ID] = struct{}{}
 		}
 		for _, fr := range fetched {
-			if fr.dialErr != nil {
+			if fr.dialErr != nil || fr.client == nil {
 				continue
 			}
 			if _, already := pendingSet[fr.node.ID]; already {
 				continue
 			}
-			needApply := !fr.usage.Available || fr.usageErr != nil
-			if !needApply {
-				for _, uid := range userIDsPerNode[fr.node.ID] {
-					if _, changed := changedUsers[uid]; changed {
-						needApply = true
-						break
+			var needApply bool
+			if fr.pushIdle {
+				// 本轮没有新帧，usage 是零值，不能据此判定节点异常（否则任何一次状态翻转
+				// 都会把所有空闲节点整机重启）。只看它是否承载了状态变化的用户；
+				// 2a 跳过了这类节点，用户列表在这里按需读取（仅在有翻转的轮次发生）。
+				uids := userIDsPerNode[fr.node.ID]
+				if uids == nil {
+					accs, err := store.ListUserInboundsByNode(fr.node.ID)
+					if err != nil {
+						result.Errors = append(result.Errors, fr.node.ID+": list accesses: "+err.Error())
+						continue
 					}
+					uids = collectUserIDs(accs)
 				}
+				needApply = containsChangedUser(uids, changedUsers)
+			} else {
+				needApply = !fr.usage.Available || fr.usageErr != nil ||
+					containsChangedUser(userIDsPerNode[fr.node.ID], changedUsers)
 			}
 			if needApply {
 				pending = append(pending, pendingApply{node: fr.node, client: fr.client})
@@ -539,27 +579,16 @@ func SyncUsageWith(ctx context.Context, store users.Store, nodeStore nodes.Store
 
 	// ── 阶段 3：下发配置（网络 IO，不持锁） ──────────────────────────────────
 	for _, pa := range pending {
+		if pa.client == nil {
+			continue // 没有可用连接的节点无法下发；由 reconcile / 重连 self-sync 兜底
+		}
 		// 下发前重新从 DB 读取最新数据（锁住读取段，下发本身不持锁）
-		mu.Lock()
-		nodeInbounds, err := ibStore.ListInboundsByNode(pa.node.ID)
+		st, err := loadNodeDesiredStateLocked(pa.node.ID, store, ibStore)
 		if err != nil {
-			result.Errors = append(result.Errors, pa.node.ID+": load inbounds: "+err.Error())
-			mu.Unlock()
+			result.Errors = append(result.Errors, pa.node.ID+": load state: "+err.Error())
 			continue
 		}
-		nodeAccesses, err := store.ListUserInboundsByNode(pa.node.ID)
-		if err != nil {
-			result.Errors = append(result.Errors, pa.node.ID+": load accesses: "+err.Error())
-			mu.Unlock()
-			continue
-		}
-		applyMap, err := store.GetUsersByIDs(collectUserIDs(nodeAccesses))
-		if err != nil {
-			result.Errors = append(result.Errors, pa.node.ID+": load usermap: "+err.Error())
-			mu.Unlock()
-			continue
-		}
-		mu.Unlock()
+		nodeInbounds, nodeAccesses, applyMap := st.inbounds, st.accesses, st.userMap
 
 		// 非故障恢复场景：优先用 AddUser/RemoveUser 热更新，避免全量重启断流。
 		// 若 delta 成功则跳过 ApplyNodeUsers；若失败则回退到全量重启（兜底）。
@@ -653,6 +682,16 @@ func aggregateNodeUsage(usage nodes.UsageStats, ibRateByTag map[string]float64) 
 }
 
 // requeueSyncPush 在 push 路径落库失败时回填 buffer，避免 ack 已发、delta 静默丢失。
+// containsChangedUser 报告 uids 中是否有本轮状态翻转的用户。
+func containsChangedUser(uids []string, changedUsers map[string]bool) bool {
+	for _, uid := range uids {
+		if _, ok := changedUsers[uid]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func requeueSyncPush(buf *nodes.UsageBuffer, fromPush bool, nodeID string, usage nodes.UsageStats) {
 	if fromPush && buf != nil {
 		buf.Requeue(nodeID, usage)
@@ -768,10 +807,10 @@ func ActivateExpiredOnHold(ctx context.Context, store users.Store, nodeStore nod
 	dirtySet := make(map[string]struct{})
 
 	// ── DB 段（持锁） ─────────────────────────────────────────────────────────
-	mu.Lock()
+	unlock := lockUsers()
+	defer unlock()
 	allUsers, err := store.ListUsers()
 	if err != nil {
-		mu.Unlock()
 		return err
 	}
 	for _, u := range allUsers {
@@ -793,7 +832,7 @@ func ActivateExpiredOnHold(ctx context.Context, store users.Store, nodeStore nod
 			dirtySet[acc.NodeID] = struct{}{}
 		}
 	}
-	mu.Unlock()
+	unlock()
 
 	// ── 下发配置（网络 IO，不持锁） ───────────────────────────────────────────
 	for nodeID := range dirtySet {
@@ -801,26 +840,13 @@ func ActivateExpiredOnHold(ctx context.Context, store users.Store, nodeStore nod
 		if err != nil {
 			continue
 		}
-		mu.Lock()
-		nodeInbounds, err := ibStore.ListInboundsByNode(nodeID)
+		st, err := loadNodeDesiredStateLocked(nodeID, store, ibStore)
 		if err != nil {
-			mu.Unlock()
-			continue
-		}
-		nodeAccesses, err := store.ListUserInboundsByNode(nodeID)
-		if err != nil {
-			mu.Unlock()
-			continue
-		}
-		userMap, err := store.GetUsersByIDs(collectUserIDs(nodeAccesses))
-		if err != nil {
-			mu.Unlock()
 			continue
 		}
 		node, _ := nodeStore.Get(nodeID)
-		mu.Unlock()
 
-		ApplyNodeUsers(ctx, client, nodeInbounds, nodeAccesses, userMap, ibStore, outboundStore, applyOpts, node) //nolint:errcheck
+		ApplyNodeUsers(ctx, client, st.inbounds, st.accesses, st.userMap, ibStore, outboundStore, applyOpts, node) //nolint:errcheck
 	}
 
 	return nil
@@ -842,10 +868,10 @@ func ResetTraffic(ctx context.Context, store users.Store, nodeStore nodes.Store,
 	dirtySet := make(map[string]struct{})
 
 	// ── DB 段（持锁） ─────────────────────────────────────────────────────────
-	mu.Lock()
+	unlock := lockUsers()
+	defer unlock()
 	allUsers, err := store.ListUsers()
 	if err != nil {
-		mu.Unlock()
 		return result, err
 	}
 	for _, user := range allUsers {
@@ -879,7 +905,7 @@ func ResetTraffic(ctx context.Context, store users.Store, nodeStore nodes.Store,
 		}
 		result.UsersReset++
 	}
-	mu.Unlock()
+	unlock()
 
 	if len(dirtySet) == 0 {
 		return result, nil
@@ -892,29 +918,14 @@ func ResetTraffic(ctx context.Context, store users.Store, nodeStore nodes.Store,
 			result.Errors = append(result.Errors, nodeID+": "+err.Error())
 			continue
 		}
-		mu.Lock()
-		nodeInbounds, err := ibStore.ListInboundsByNode(nodeID)
+		st, err := loadNodeDesiredStateLocked(nodeID, store, ibStore)
 		if err != nil {
-			result.Errors = append(result.Errors, nodeID+": list inbounds: "+err.Error())
-			mu.Unlock()
-			continue
-		}
-		nodeAccesses, err := store.ListUserInboundsByNode(nodeID)
-		if err != nil {
-			result.Errors = append(result.Errors, nodeID+": list accesses: "+err.Error())
-			mu.Unlock()
-			continue
-		}
-		userMap, err := store.GetUsersByIDs(collectUserIDs(nodeAccesses))
-		if err != nil {
-			result.Errors = append(result.Errors, nodeID+": get users: "+err.Error())
-			mu.Unlock()
+			result.Errors = append(result.Errors, nodeID+": load state: "+err.Error())
 			continue
 		}
 		node, _ := nodeStore.Get(nodeID)
-		mu.Unlock()
 
-		status, _, err := ApplyNodeUsers(ctx, client, nodeInbounds, nodeAccesses, userMap, ibStore, outboundStore, applyOpts, node)
+		status, _, err := ApplyNodeUsers(ctx, client, st.inbounds, st.accesses, st.userMap, ibStore, outboundStore, applyOpts, node)
 		if err != nil {
 			result.Errors = append(result.Errors, nodeID+": reload: "+err.Error())
 			continue

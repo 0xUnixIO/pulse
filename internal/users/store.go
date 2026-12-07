@@ -139,6 +139,7 @@ type Store interface {
 	// GetPasswordBySubToken 根据 sub_token 返回用户 ID 和门户密码 hash，供登录验证使用。
 	GetPasswordBySubToken(subToken string) (userID string, hash string, err error)
 	// GetPasswordByUsername 根据 username 返回用户 ID、密码 hash、sub_token，供 /user 账号登录使用。
+	// 管理员账号视为不存在（返回 ErrUserNotFound）：管理员只能走控制面登录。
 	GetPasswordByUsername(username string) (userID string, hash string, subToken string, err error)
 	// GetAdminUser 返回第一个 is_admin=true 的用户，没找到返回 ErrUserNotFound。
 	GetAdminUser() (User, error)

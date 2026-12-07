@@ -63,6 +63,13 @@ func loadNodeDesiredState(nodeID string, userStore users.Store, ibStore inbounds
 	return nodeDesiredState{inbounds: nodeInbounds, accesses: accesses, userMap: userMap}, nil
 }
 
+// loadNodeDesiredStateLocked 在 mu 保护下读取节点期望状态（panic 时同样释放锁）。
+func loadNodeDesiredStateLocked(nodeID string, userStore users.Store, ibStore inbounds.InboundStore) (nodeDesiredState, error) {
+	unlock := lockUsers()
+	defer unlock()
+	return loadNodeDesiredState(nodeID, userStore, ibStore)
+}
+
 func (st nodeDesiredState) configHash() string {
 	nodeInbounds, accesses, userMap := st.inbounds, st.accesses, st.userMap
 
