@@ -218,10 +218,6 @@ func SyncUsageWith(ctx context.Context, store users.Store, nodeStore nodes.Store
 	massOutage := totalNodes > 1 && failedCount*2 > totalNodes
 
 	mu.Lock()
-	// 记录本轮已首次处理的用户，确保连接数从零开始累加而非叠加上轮旧值
-	connResetUsers := make(map[string]struct{})
-	// 跨节点全局 IP 集合，用于精确计算设备数（同一 IP 连多个节点只算一台）
-	globalIPsByUser := make(map[string]map[string]struct{})
 	date := now.Format("2006-01-02")
 	// changedUsers: userID → 新的 EffectiveEnabled 状态（true=启用，false=禁用）
 	// 跨节点补全时用于判断该走 AddUser 还是 RemoveUser。
@@ -229,7 +225,19 @@ func SyncUsageWith(ctx context.Context, store users.Store, nodeStore nodes.Store
 	// 记录每个节点包含的用户 ID 集合，用于补全时无需再查数据库。
 	userIDsPerNode := make(map[string][]string)
 
-	for _, fr := range fetched {
+	// 2a：逐节点只读——解析 delta、查本节点用户与倍率，不写用户表。
+	// 用户读取与写入都推迟到 2b/2c 跨节点合并后各做一次，避免「节点数 × 用户数」次往返。
+	type nodeAcct struct {
+		fr          *nodeFetch
+		userIDs     []string // 本节点用户（去重）
+		deltaByUser map[string]*syncUserDelta
+		upDelta     int64
+		downDelta   int64
+	}
+	var accts []*nodeAcct
+
+	for i := range fetched {
+		fr := &fetched[i]
 		// context 被取消（server 正在关闭）时跳过记录，避免把所有节点同时标记为离线
 		if ctx.Err() != nil {
 			break
@@ -275,36 +283,23 @@ func SyncUsageWith(ctx context.Context, store users.Store, nodeStore nodes.Store
 			nodeResetFail(fr.node.ID)
 		}
 
-		// push 路径落库失败时回填 buffer，避免 ack 已发、delta 静默丢失。
-		requeuePush := func() {
-			if fr.fromPush && usageBuf != nil {
-				usageBuf.Requeue(fr.node.ID, fr.usage)
-			}
-		}
-
 		userAccesses, err := store.ListUserInboundsByNode(fr.node.ID)
 		if err != nil {
 			result.Errors = append(result.Errors, fr.node.ID+": "+err.Error())
-			requeuePush()
+			requeueSyncPush(usageBuf, fr.fromPush, fr.node.ID, fr.usage)
 			continue
 		}
 		// 记录本节点用户列表（用于后续补全跨节点重下发，避免事后再查 DB）
 		nodeUIDs := collectUserIDs(userAccesses)
 		userIDsPerNode[fr.node.ID] = nodeUIDs
-		userMap, err := store.GetUsersByIDs(nodeUIDs)
-		if err != nil {
-			result.Errors = append(result.Errors, fr.node.ID+": "+err.Error())
-			requeuePush()
-			continue
-		}
-
 		// 构建 inbound tag → TrafficRate 映射
 		nodeInbounds, err := ibStore.ListInboundsByNode(fr.node.ID)
 		if err != nil {
 			result.Errors = append(result.Errors, fr.node.ID+": list inbounds: "+err.Error())
-			requeuePush()
+			requeueSyncPush(usageBuf, fr.fromPush, fr.node.ID, fr.usage)
 			continue
 		}
+
 		ibRateByTag := make(map[string]float64, len(nodeInbounds))
 		for _, ib := range nodeInbounds {
 			tag := ib.Tag
@@ -318,155 +313,189 @@ func SyncUsageWith(ctx context.Context, store users.Store, nodeStore nodes.Store
 			ibRateByTag[tag] = rate
 		}
 
-		// 解析 V2Ray Stats 的复合用户名（username@@@tag），按真实用户名聚合流量
-		type userDelta struct {
-			upload      int64
-			download    int64
-			rawUpload   int64
-			rawDownload int64
-			connections int
-			devices     int                 // 节点直接回报的设备数，当 sourceIPs 缺失时作为 fallback
-			sourceIPs   map[string]struct{} // 跨节点/inbound 全局去重
-			hasTraffic  bool
-		}
-		deltaByUser := make(map[string]*userDelta)
-		// 实际流量按服务器网卡承载口径统计：每份用户流量进出节点各计一次（转发放大），
-		// 再加上 TCP 头/重传/TLS 开销，统一按 ×2.2 放大（ss 实测 2.2，tls/中转略高）。
-		// 计费流量同样按 ×2.2 后的实际计算（计费 = 实际 × 节点倍率）。
-		amp := func(v int64) int64 { return v * 22 / 10 }
-		nodeUploadDelta := amp(fr.usage.UploadTotal)
-		nodeDownloadDelta := amp(fr.usage.DownloadTotal)
-		for _, item := range fr.usage.Users {
-			realUser, ibTag := parseCompositeUser(item.User)
-			rate := 1.0
-			if ibTag != "" {
-				if r, ok := ibRateByTag[ibTag]; ok {
-					rate = r
+		deltaByUser, upDelta, downDelta := aggregateNodeUsage(fr.usage, ibRateByTag)
+		accts = append(accts, &nodeAcct{
+			fr: fr, userIDs: nodeUIDs, deltaByUser: deltaByUser,
+			upDelta: upDelta, downDelta: downDelta,
+		})
+	}
+
+	// 2b：一次性读取本轮涉及的全部用户快照。
+	var allIDs []string
+	{
+		seen := make(map[string]struct{})
+		for _, a := range accts {
+			for _, id := range a.userIDs {
+				if _, ok := seen[id]; !ok {
+					seen[id] = struct{}{}
+					allIDs = append(allIDs, id)
 				}
 			}
-			d, ok := deltaByUser[realUser]
-			if !ok {
-				d = &userDelta{sourceIPs: make(map[string]struct{})}
-				deltaByUser[realUser] = d
-			}
-			d.rawUpload += amp(item.UploadTotal)
-			d.rawDownload += amp(item.DownloadTotal)
-			d.upload += amp(applyRate(item.UploadTotal, rate))
-			d.download += amp(applyRate(item.DownloadTotal, rate))
-			d.connections += item.Connections
-			d.devices += item.Devices
-			for _, ip := range item.SourceIPs {
-				d.sourceIPs[ip] = struct{}{}
-			}
-			if item.UploadTotal > 0 || item.DownloadTotal > 0 {
-				d.hasTraffic = true
-			}
 		}
-		if nodeUploadDelta == 0 && nodeDownloadDelta == 0 {
-			for _, item := range fr.usage.Users {
-				nodeUploadDelta += amp(item.UploadTotal)
-				nodeDownloadDelta += amp(item.DownloadTotal)
-			}
-		}
+	}
+	userMap, err := store.GetUsersByIDs(allIDs)
+	usersOK := err == nil
+	if err != nil {
+		result.Errors = append(result.Errors, "load users: "+err.Error())
+	}
 
-		reloadNeeded := false
-		seenUsers := make(map[string]struct{})
-		for _, acc := range userAccesses {
-			if _, seen := seenUsers[acc.UserID]; seen {
-				continue
-			}
-			seenUsers[acc.UserID] = struct{}{}
-
-			user, ok := userMap[acc.UserID]
-			if !ok {
-				continue
-			}
-			prevEnabled := user.EffectiveEnabledAt(now)
-
-			// 本轮首次处理该用户时，清零连接数和设备数，确保跨节点累加从零开始
-			if _, seen := connResetUsers[user.ID]; !seen {
-				user.Connections = 0
-				user.Devices = 0
-				connResetUsers[user.ID] = struct{}{}
-			}
-
-			if d, ok := deltaByUser[user.Username]; ok {
-				user.UploadBytes += d.upload
-				user.DownloadBytes += d.download
-				user.RawUploadBytes += d.rawUpload
-				user.RawDownloadBytes += d.rawDownload
-				user.Connections += d.connections
-				if d.hasTraffic {
-					user.OnlineAt = &now
+	// 2c：按用户跨节点合并本轮增量。连接数/设备数是本轮快照：首次出现时从零开始，
+	// 设备数按跨节点源 IP 去重（同一 IP 连多个节点只算一台）。
+	type userAgg struct {
+		user        users.User // 本轮读取的快照
+		prevEnabled bool
+		up, down    int64
+		rawUp       int64
+		rawDown     int64
+		conns       int
+		devFallback int
+		ips         map[string]struct{}
+		online      bool
+	}
+	aggs := make(map[string]*userAgg)
+	var aggOrder []string
+	var nodeTraffic []users.UserNodeTraffic
+	pairs := 0
+	if usersOK {
+		for _, a := range accts {
+			for _, uid := range a.userIDs {
+				u, ok := userMap[uid]
+				if !ok {
+					continue
 				}
-			}
-			// 跨节点全局 IP 去重：将本节点 IP 合并入全局集合，然后 SET（非累加）设备数。
-			// 当节点只回报 Devices 数量而不回报 SourceIPs 列表时，以节点值作为 fallback。
-			if d, ok := deltaByUser[user.Username]; ok {
-				if globalIPsByUser[user.Username] == nil {
-					globalIPsByUser[user.Username] = make(map[string]struct{})
+				pairs++
+				ag, ok := aggs[uid]
+				if !ok {
+					ag = &userAgg{user: u, prevEnabled: u.EffectiveEnabledAt(now)}
+					aggs[uid] = ag
+					aggOrder = append(aggOrder, uid)
 				}
+				d, ok := a.deltaByUser[u.Username]
+				if !ok {
+					continue
+				}
+				ag.up += d.upload
+				ag.down += d.download
+				ag.rawUp += d.rawUpload
+				ag.rawDown += d.rawDownload
+				ag.conns += d.connections
+				ag.devFallback += d.devices
 				for ip := range d.sourceIPs {
-					globalIPsByUser[user.Username][ip] = struct{}{}
+					if ag.ips == nil {
+						ag.ips = make(map[string]struct{})
+					}
+					ag.ips[ip] = struct{}{}
+				}
+				if d.hasTraffic {
+					ag.online = true
+					nodeTraffic = append(nodeTraffic, users.UserNodeTraffic{
+						UserID: uid, NodeID: a.fr.node.ID, Date: date,
+						Upload: d.upload, Download: d.download,
+						RawUpload: d.rawUpload, RawDownload: d.rawDownload,
+					})
 				}
 			}
-			ipCount := len(globalIPsByUser[user.Username])
-			if ipCount > 0 {
-				user.Devices = ipCount
-			} else if d, ok := deltaByUser[user.Username]; ok {
-				// sourceIPs 为空时回退到节点上报的设备数（跨 inbound 累加，可能略有重叠）
-				user.Devices = d.devices
-			}
+		}
+	}
 
-			user.UsedBytes = user.UploadBytes + user.DownloadBytes
-			// 使用 savedUser 接收持久化结果，不写回 userMap，避免本节点累加的脏数据
-			// 在同一用户出现在多个节点时被下一个节点循环的 GetUsersByIDs 读到旧值。
-			savedUser, err := store.UpsertUser(user)
-			if err != nil {
-				result.Errors = append(result.Errors, fr.node.ID+": "+err.Error())
-				continue
-			}
-			// 超限且用户开启了自动重置：先落库本轮流量，再原子地扣减有效期换取重置，
+	// 只写本轮真正有变化的用户：空闲用户（无流量、连接/设备数仍为 0）不产生任何写入。
+	newUsers := make(map[string]users.User, len(aggs))
+	var updates []users.UsageUpdate
+	for _, uid := range aggOrder {
+		ag := aggs[uid]
+		devices := ag.devFallback
+		if len(ag.ips) > 0 {
+			devices = len(ag.ips)
+		}
+		nu := ag.user
+		nu.UploadBytes += ag.up
+		nu.DownloadBytes += ag.down
+		nu.UsedBytes = nu.UploadBytes + nu.DownloadBytes
+		nu.RawUploadBytes += ag.rawUp
+		nu.RawDownloadBytes += ag.rawDown
+		nu.Connections = ag.conns
+		nu.Devices = devices
+		var onlineAt *time.Time
+		if ag.online {
+			onlineAt = &now
+			nu.OnlineAt = &now
+		}
+		newUsers[uid] = nu
+		if ag.up == 0 && ag.down == 0 && ag.rawUp == 0 && ag.rawDown == 0 && !ag.online &&
+			ag.conns == ag.user.Connections && devices == ag.user.Devices {
+			continue
+		}
+		updates = append(updates, users.UsageUpdate{
+			UserID:      uid,
+			UploadDelta: ag.up, DownloadDelta: ag.down,
+			RawUploadDelta: ag.rawUp, RawDownloadDelta: ag.rawDown,
+			Connections: ag.conns, Devices: devices, OnlineAt: onlineAt,
+		})
+	}
+
+	// 用户写入在一个事务里完成；失败时整批回填 push 帧（ack 已发，不能静默丢），
+	// 且这些节点本轮不写节点总量，下轮重放时才不会双计。
+	written := false
+	if usersOK {
+		if err := store.ApplyUsage(updates, nodeTraffic); err != nil {
+			result.Errors = append(result.Errors, "apply usage: "+err.Error())
+		} else {
+			written = true
+			result.UsersUpdated += pairs
+		}
+	}
+	if !written {
+		for _, a := range accts {
+			requeueSyncPush(usageBuf, a.fr.fromPush, a.fr.node.ID, a.fr.usage)
+		}
+	}
+
+	// 2d：状态翻转检测（超限/到期/自动重置），只在写入成功后进行。
+	if written {
+		for _, uid := range aggOrder {
+			ag := aggs[uid]
+			savedUser := newUsers[uid]
+			// 超限且用户开启了自动重置：本轮流量已落库，再原子地扣减有效期换取重置，
 			// 成功则用户保持（或恢复）可用；不满足条件时保持超限处置。
 			if reset, ok := autoResetTraffic(ctx, store, savedUser, now, applyOpts.Alerter); ok {
 				savedUser = reset
 				result.AutoTrafficResets++
 			}
-			statusChanged := prevEnabled != savedUser.EffectiveEnabledAt(now)
-			if statusChanged {
-				reloadNeeded = true
-				changedUsers[user.ID] = savedUser.EffectiveEnabledAt(now)
-				switch savedUser.EffectiveStatusAt(now) {
-				case users.StatusLimited:
-					sendAlert(ctx, applyOpts.Alerter, "流量超限", fmt.Sprintf("用户 %s 已超出流量限额", savedUser.Username))
-				case users.StatusExpired:
-					sendAlert(ctx, applyOpts.Alerter, "用户到期", fmt.Sprintf("用户 %s 已到期", savedUser.Username))
-				}
+			if ag.prevEnabled == savedUser.EffectiveEnabledAt(now) {
+				continue
 			}
-			result.UsersUpdated++
+			changedUsers[uid] = savedUser.EffectiveEnabledAt(now)
+			switch savedUser.EffectiveStatusAt(now) {
+			case users.StatusLimited:
+				sendAlert(ctx, applyOpts.Alerter, "流量超限", fmt.Sprintf("用户 %s 已超出流量限额", savedUser.Username))
+			case users.StatusExpired:
+				sendAlert(ctx, applyOpts.Alerter, "用户到期", fmt.Sprintf("用户 %s 已到期", savedUser.Username))
+			}
 		}
+	}
 
-		if nodeUploadDelta > 0 || nodeDownloadDelta > 0 {
-			if err := nodeStore.AddTraffic(fr.node.ID, nodeUploadDelta, nodeDownloadDelta); err != nil {
+	// 2e：节点总量（每节点两条累加语句，节点数级别）+ 含变化用户的节点进入下发队列。
+	for _, a := range accts {
+		fr := a.fr
+		if !written && fr.fromPush && usageBuf != nil {
+			continue // 已回填，下轮整体重放
+		}
+		if a.upDelta > 0 || a.downDelta > 0 {
+			if err := nodeStore.AddTraffic(fr.node.ID, a.upDelta, a.downDelta); err != nil {
 				result.Errors = append(result.Errors, fr.node.ID+": add traffic: "+err.Error())
 			}
-			if err := nodeStore.AddNodeDailyUsage(fr.node.ID, date, nodeUploadDelta, nodeDownloadDelta); err != nil {
+			if err := nodeStore.AddNodeDailyUsage(fr.node.ID, date, a.upDelta, a.downDelta); err != nil {
 				result.Errors = append(result.Errors, fr.node.ID+": daily usage: "+err.Error())
 			}
 		}
-
-		for userID, user := range userMap {
-			d, ok := deltaByUser[user.Username]
-			if !ok || !d.hasTraffic {
-				continue
-			}
-			if err := store.AddUserNodeTraffic(userID, fr.node.ID, date, d.upload, d.download, d.rawUpload, d.rawDownload); err != nil {
-				result.Errors = append(result.Errors, fr.node.ID+": user node traffic: "+err.Error())
-			}
+		if fr.client == nil || len(changedUsers) == 0 {
+			continue
 		}
-
-		if reloadNeeded && fr.client != nil {
-			pending = append(pending, pendingApply{node: fr.node, client: fr.client})
+		for _, uid := range a.userIDs {
+			if _, changed := changedUsers[uid]; changed {
+				pending = append(pending, pendingApply{node: fr.node, client: fr.client})
+				break
+			}
 		}
 	}
 
@@ -560,6 +589,74 @@ func SyncUsageWith(ctx context.Context, store users.Store, nodeStore nodes.Store
 	}
 
 	return result, nil
+}
+
+// syncUserDelta 是单节点单用户（按真实用户名聚合多个 inbound）的本轮增量。
+type syncUserDelta struct {
+	upload      int64
+	download    int64
+	rawUpload   int64
+	rawDownload int64
+	connections int
+	devices     int                 // 节点直接回报的设备数，当 sourceIPs 缺失时作为 fallback
+	sourceIPs   map[string]struct{} // 跨节点/inbound 全局去重
+	hasTraffic  bool
+}
+
+// aggregateNodeUsage 把节点上报的 V2Ray Stats（复合用户名 username@tag）按真实用户名聚合，
+// 并返回节点总增量。
+//
+// 实际流量按服务器网卡承载口径统计：每份用户流量进出节点各计一次（转发放大），
+// 再加上 TCP 头/重传/TLS 开销，统一按 ×2.2 放大（ss 实测 2.2，tls/中转略高）。
+// 计费流量同样按 ×2.2 后的实际计算（计费 = 实际 × 节点倍率）。
+func aggregateNodeUsage(usage nodes.UsageStats, ibRateByTag map[string]float64) (map[string]*syncUserDelta, int64, int64) {
+	amp := func(v int64) int64 { return v * 22 / 10 }
+	deltaByUser := make(map[string]*syncUserDelta, len(usage.Users))
+	nodeUp := amp(usage.UploadTotal)
+	nodeDown := amp(usage.DownloadTotal)
+	for _, item := range usage.Users {
+		realUser, ibTag := parseCompositeUser(item.User)
+		rate := 1.0
+		if ibTag != "" {
+			if r, ok := ibRateByTag[ibTag]; ok {
+				rate = r
+			}
+		}
+		d, ok := deltaByUser[realUser]
+		if !ok {
+			d = &syncUserDelta{}
+			deltaByUser[realUser] = d
+		}
+		d.rawUpload += amp(item.UploadTotal)
+		d.rawDownload += amp(item.DownloadTotal)
+		d.upload += amp(applyRate(item.UploadTotal, rate))
+		d.download += amp(applyRate(item.DownloadTotal, rate))
+		d.connections += item.Connections
+		d.devices += item.Devices
+		for _, ip := range item.SourceIPs {
+			if d.sourceIPs == nil {
+				d.sourceIPs = make(map[string]struct{}, len(item.SourceIPs))
+			}
+			d.sourceIPs[ip] = struct{}{}
+		}
+		if item.UploadTotal > 0 || item.DownloadTotal > 0 {
+			d.hasTraffic = true
+		}
+	}
+	if nodeUp == 0 && nodeDown == 0 {
+		for _, item := range usage.Users {
+			nodeUp += amp(item.UploadTotal)
+			nodeDown += amp(item.DownloadTotal)
+		}
+	}
+	return deltaByUser, nodeUp, nodeDown
+}
+
+// requeueSyncPush 在 push 路径落库失败时回填 buffer，避免 ack 已发、delta 静默丢失。
+func requeueSyncPush(buf *nodes.UsageBuffer, fromPush bool, nodeID string, usage nodes.UsageStats) {
+	if fromPush && buf != nil {
+		buf.Requeue(nodeID, usage)
+	}
 }
 
 // tryDeltaUsers 通过 AddUser/RemoveUser 对节点做增量用户变更，避免全量重启。
@@ -966,11 +1063,13 @@ func ApplyNodeUsers(ctx context.Context, client *nodes.Client, nodeInbounds []in
 		if allIbs, err := ibStore.ListInbounds(); err == nil {
 			for _, ib := range allIbs {
 				allInboundMap[ib.ID] = ib
-				if accs, err := applyOpts.UserStore.ListUserInboundsByInbound(ib.ID); err == nil {
-					for _, acc := range accs {
-						userInboundMap[acc.ID] = acc
-					}
-				}
+			}
+		}
+		// 只取 nodeib: 出口实际引用到的凭据。原先对全系统每个 inbound 各查一次
+		// user_inbounds，每次下发都是「inbound 数」次往返外加整表数据。
+		for _, uibID := range referencedNodeInboundCreds(nodeInbounds, globalRouteRules) {
+			if acc, err := applyOpts.UserStore.GetUserInbound(uibID); err == nil {
+				userInboundMap[acc.ID] = acc
 			}
 		}
 		if allNodes, err := applyOpts.NodeStore.List(); err == nil {
@@ -1054,6 +1153,37 @@ func ApplyNodeUsers(ctx context.Context, client *nodes.Client, nodeInbounds []in
 	}
 
 	return status, cfg, nil
+}
+
+// referencedNodeInboundCreds 收集 proxycfg.Build 解析 "nodeib:<ibID>:<userInboundID>"
+// 出口时会用到的 userInboundID（来源与 Build 中 ensureOutbound 的调用点一致：
+// 全局分流规则与本节点 inbound 的出口绑定）。
+func referencedNodeInboundCreds(nodeInbounds []inbounds.Inbound, rules []routerules.RouteRule) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(obID string) {
+		rest, ok := strings.CutPrefix(obID, proxycfg.NodeInboundPrefix)
+		if !ok {
+			return
+		}
+		sep := strings.LastIndex(rest, ":")
+		if sep < 0 {
+			return
+		}
+		id := rest[sep+1:]
+		if _, dup := seen[id]; dup || id == "" {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	for _, rr := range rules {
+		add(rr.OutboundID)
+	}
+	for _, ib := range nodeInbounds {
+		add(ib.OutboundID)
+	}
+	return out
 }
 
 func filterEnabled(accesses []users.UserInbound, userMap map[string]users.User) []users.UserInbound {

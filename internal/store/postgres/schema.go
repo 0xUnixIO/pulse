@@ -433,6 +433,20 @@ var schemaMigrations = []migration{
 			`ALTER TABLE users ADD COLUMN IF NOT EXISTS auto_traffic_reset BOOLEAN NOT NULL DEFAULT FALSE`,
 		},
 	},
+	{
+		version: 7,
+		label:   "按日期/时间过滤的查询索引（仪表盘今日流量、状态页可用性条、订阅 host 查询）",
+		stmts: []string{
+			// 主键 (user_id, node_id, date) 用不上 WHERE date = ?；该表不按日期清理，
+			// 无索引时每次打开仪表盘都全表扫描，耗时随运行天数线性增长。
+			`CREATE INDEX IF NOT EXISTS idx_user_node_daily_usage_date_node ON user_node_daily_usage(date, node_id)`,
+			// 主键 (node_id, checked_at) 用不上跨节点的 WHERE checked_at >= ?（状态页近 3 天、清理任务）。
+			`CREATE INDEX IF NOT EXISTS idx_node_uptime_log_checked_at ON node_uptime_log(checked_at)`,
+			// 每次订阅拉取 / 配置下发都会按 inbound 查 host、按节点查 inbound。
+			`CREATE INDEX IF NOT EXISTS idx_hosts_inbound_id ON hosts(inbound_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_inbounds_node_id ON inbounds(node_id)`,
+		},
+	},
 }
 
 func (db *DB) init() error {

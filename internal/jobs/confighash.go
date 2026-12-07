@@ -32,18 +32,39 @@ func ComputeNodeConfigHash(
 ) (string, error) {
 	_ = ctx // store 当前接口未传 ctx；保留参数便于将来对齐
 
-	nodeInbounds, err := ibStore.ListInboundsByNode(nodeID)
+	st, err := loadNodeDesiredState(nodeID, userStore, ibStore)
 	if err != nil {
 		return "", err
+	}
+	return st.configHash(), nil
+}
+
+// nodeDesiredState 是一次读取得到的节点期望状态：inbound、凭据与用户快照。
+// 对账同时需要期望 hash 与「应断开用户」，两者共用一次读取。
+type nodeDesiredState struct {
+	inbounds []inbounds.Inbound
+	accesses []users.UserInbound
+	userMap  map[string]users.User
+}
+
+func loadNodeDesiredState(nodeID string, userStore users.Store, ibStore inbounds.InboundStore) (nodeDesiredState, error) {
+	nodeInbounds, err := ibStore.ListInboundsByNode(nodeID)
+	if err != nil {
+		return nodeDesiredState{}, err
 	}
 	accesses, err := userStore.ListUserInboundsByNode(nodeID)
 	if err != nil {
-		return "", err
+		return nodeDesiredState{}, err
 	}
 	userMap, err := userStore.GetUsersByIDs(collectUserIDs(accesses))
 	if err != nil {
-		return "", err
+		return nodeDesiredState{}, err
 	}
+	return nodeDesiredState{inbounds: nodeInbounds, accesses: accesses, userMap: userMap}, nil
+}
+
+func (st nodeDesiredState) configHash() string {
+	nodeInbounds, accesses, userMap := st.inbounds, st.accesses, st.userMap
 
 	ibByID := make(map[string]inbounds.Inbound, len(nodeInbounds))
 	ibEntries := make([]confighash.InboundEntry, 0, len(nodeInbounds))
@@ -116,7 +137,7 @@ func ComputeNodeConfigHash(
 		})
 	}
 
-	return confighash.Compute(userEntries, ibEntries), nil
+	return confighash.Compute(userEntries, ibEntries)
 }
 
 // inboundTag 返回 inbound 的 V2Ray 配置 tag，与 proxycfg 内部回退规则保持一致。

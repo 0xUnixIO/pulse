@@ -64,6 +64,9 @@ var _ coremanager.Manager = (*Manager)(nil)
 
 const maxLogs = 2000
 
+// logCaptureBuf 是 xray log handler 到解析协程之间的 channel 容量。
+const logCaptureBuf = 4096
+
 // maxSourceIPsPerUser 限制每用户每个采集周期内追踪的最大源 IP 数量。
 // 防止 IPv6 轮换等场景下内存无限膨胀；超过此值后新 IP 不再记录。
 const maxSourceIPsPerUser = 256
@@ -96,7 +99,7 @@ type Manager struct {
 	lastConfig     string
 	configFile     string // 持久化路径（用于进程重启恢复）
 
-	logs        []string
+	logs        ring[string]
 	subscribers map[int64]chan string
 	nextSubID   int64
 
@@ -119,7 +122,7 @@ type Manager struct {
 
 	// accessLogBuf 缓冲最近解析出的 access log 条目，供控制面定期拉取。
 	// DrainAccessLogs() 调用后清空。仅在 mu 下访问。
-	accessLogBuf []coremanager.AccessLogEntry
+	accessLogBuf ring[coremanager.AccessLogEntry]
 
 	// 实时网速缓存（后台协程每 2s 采样更新）
 	speedMu     sync.RWMutex
@@ -146,7 +149,8 @@ type Manager struct {
 // 传入空字符串则不持久化（适用于测试）。
 func NewManager(configFile string) *Manager {
 	return &Manager{
-		logs:             make([]string, 0, maxLogs),
+		logs:             newRing[string](maxLogs),
+		accessLogBuf:     newRing[coremanager.AccessLogEntry](maxAccessLogBuf),
 		configFile:       configFile,
 		subscribers:      make(map[int64]chan string),
 		activeSessions:   make(map[string]string),
@@ -234,9 +238,10 @@ func (m *Manager) startLocked(config string) error {
 
 	// 接管 xray-core 的全局 log handler：同时写 stdout（保留 journald）和面板缓冲区。
 	// 必须在 mu.Unlock() 之后注册，避免 handler 回调时与 mu 产生死锁。
-	logCh := make(chan string, 256)
-	stdoutHandler := xrayCommonLog.NewLogger(xrayCommonLog.CreateStdoutLogWriter())
-	xrayCommonLog.RegisterHandler(&xrayLogHandler{stdout: stdoutHandler, ch: logCh})
+	// 缓冲要够大：满了 handler 会丢行，丢掉的「connection ends」会让 activeSessions 永久残留，
+	// 丢掉的 access log 行则直接少记。连接突发时 256 行很快就满。
+	logCh := make(chan string, logCaptureBuf)
+	xrayCommonLog.RegisterHandler(newXrayLogHandler(logCh))
 	go m.runLogCapture(logCh, stopCh)
 
 	// 持久化配置，进程重启后可自动恢复
@@ -284,7 +289,7 @@ func (m *Manager) stop(dropConns bool) error {
 	m.sessionProtocol = make(map[string]string)
 	m.sessionRemoteIP = make(map[string]string)
 	m.lastDispatcherSID = ""
-	m.accessLogBuf = m.accessLogBuf[:0]
+	m.accessLogBuf.reset()
 	m.appendLogLocked("xray stopping")
 	m.mu.Unlock()
 
@@ -292,8 +297,9 @@ func (m *Manager) stop(dropConns bool) error {
 		close(stopCh)
 	}
 
-	// 卸载自定义 log handler，恢复默认 stdout 输出，避免 logCapture goroutine 退出后悬空引用
-	xrayCommonLog.RegisterHandler(xrayCommonLog.NewLogger(xrayCommonLog.CreateStdoutLogWriter()))
+	// 卸载解析用 handler，避免 logCapture goroutine 退出后悬空引用。
+	// 换上的 stdout handler 同样过滤 info 级：重载后旧实例还要排空存量连接，仍会出日志。
+	xrayCommonLog.RegisterHandler(newXrayLogHandler(nil))
 
 	closeErr := instance.Close()
 
@@ -625,9 +631,7 @@ func (m *Manager) RuntimeInfo(context.Context) coremanager.RuntimeInfo {
 func (m *Manager) Logs() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]string, len(m.logs))
-	copy(out, m.logs)
-	return out
+	return m.logs.snapshot()
 }
 
 // Subscribe 注册日志订阅者，返回订阅 ID 和只读 channel。
@@ -658,11 +662,7 @@ func (m *Manager) appendLogLocked(line string) {
 	if line == "" {
 		return
 	}
-	if len(m.logs) == maxLogs {
-		copy(m.logs, m.logs[1:])
-		m.logs = m.logs[:maxLogs-1]
-	}
-	m.logs = append(m.logs, line)
+	m.logs.push(line)
 	for _, c := range m.subscribers {
 		select {
 		case c <- line:
@@ -868,30 +868,25 @@ func (m *Manager) parseAccessLog(line string) {
 		SessionID:   m.lastDispatcherSID,
 		Time:        time.Now(),
 	}
-	if len(m.accessLogBuf) >= maxAccessLogBuf {
-		copy(m.accessLogBuf, m.accessLogBuf[1:])
-		m.accessLogBuf = m.accessLogBuf[:len(m.accessLogBuf)-1]
-	}
-	m.accessLogBuf = append(m.accessLogBuf, entry)
+	m.accessLogBuf.push(entry)
 }
 
 // DrainAccessLogs 取走并清空 access log 缓冲区，同时填充 RemoteIP（从 sessionRemoteIP 关联）。
 func (m *Manager) DrainAccessLogs() []coremanager.AccessLogEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.accessLogBuf) == 0 {
+	if m.accessLogBuf.len() == 0 {
 		return nil
 	}
-	out := make([]coremanager.AccessLogEntry, len(m.accessLogBuf))
-	for i, e := range m.accessLogBuf {
-		if e.SessionID != "" {
-			if remoteIP, ok := m.sessionRemoteIP[e.SessionID]; ok {
-				e.RemoteIP = remoteIP
+	out := m.accessLogBuf.snapshot()
+	for i := range out {
+		if sid := out[i].SessionID; sid != "" {
+			if remoteIP, ok := m.sessionRemoteIP[sid]; ok {
+				out[i].RemoteIP = remoteIP
 			}
 		}
-		out[i] = e
 	}
-	m.accessLogBuf = m.accessLogBuf[:0]
+	m.accessLogBuf.reset()
 	return out
 }
 
@@ -1032,18 +1027,43 @@ func (m *Manager) runSpeedSampler(stop <-chan struct{}) {
 	}
 }
 
+// stdoutVerboseEnv 设为 1 时把 xray 的 info 级与 access 日志也写到 stdout（排障用）。
+const stdoutVerboseEnv = "PULSE_XRAY_STDOUT_VERBOSE"
+
 // xrayLogHandler 实现 xrayCommonLog.Handler 接口，
-// 接管 xray-core 全局 log handler 后同时写 stdout 和 manager 日志缓冲区。
+// 接管 xray-core 全局 log handler：全部日志行交给 manager 解析（会话、源 IP、access log），
+// stdout 默认只写 warning 及以上。
+//
+// 为了解析会话，配置的 loglevel 是 info，每条代理连接约 6 行。原先这些行全部同时写到
+// stdout，进 journald（默认上限 4 GB）或 OpenRC 的 /var/log/pulse-node.log（不轮转），
+// 繁忙节点几天就是数 GB 磁盘，外加每行一次 write 和 journald 的处理开销。
+// access log 已经由控制面入库，stdout 这份是纯冗余。
 type xrayLogHandler struct {
-	stdout xrayCommonLog.Handler
-	ch     chan<- string
+	stdout  xrayCommonLog.Handler
+	ch      chan<- string // nil 时只写 stdout（实例停止后的兜底 handler）
+	verbose bool
+}
+
+func newXrayLogHandler(ch chan<- string) *xrayLogHandler {
+	return &xrayLogHandler{
+		stdout:  xrayCommonLog.NewLogger(xrayCommonLog.CreateStdoutLogWriter()),
+		ch:      ch,
+		verbose: os.Getenv(stdoutVerboseEnv) == "1",
+	}
 }
 
 func (h *xrayLogHandler) Handle(msg xrayCommonLog.Message) {
-	if gm, ok := msg.(*xrayCommonLog.GeneralMessage); ok && gm.Severity == xrayCommonLog.Severity_Debug {
+	gm, general := msg.(*xrayCommonLog.GeneralMessage)
+	if general && gm.Severity == xrayCommonLog.Severity_Debug {
 		return
 	}
-	h.stdout.Handle(msg) // 保留 journald 输出
+	// info 级与 access/dns 等非 general 消息只进解析，不进 journald / 日志文件。
+	if h.verbose || (general && gm.Severity != xrayCommonLog.Severity_Info) {
+		h.stdout.Handle(msg)
+	}
+	if h.ch == nil {
+		return
+	}
 	line := msg.String()
 	select {
 	case h.ch <- line:

@@ -165,6 +165,11 @@ type Store interface {
 	// GetUsersByIDs 批量获取 User，返回 map[userID]User。
 	GetUsersByIDs(ids []string) (map[string]User, error)
 
+	// ApplyUsage 在一个事务内批量写入流量同步结果：用户字节原子累加、连接数/设备数覆盖、
+	// 用户节点日流量累加。全部成功或全部失败，失败时调用方可安全地整体重试（不会双计）。
+	// 只改流量相关列，不覆盖 status / expire_at 等管理字段。
+	ApplyUsage(updates []UsageUpdate, nodeTraffic []UserNodeTraffic) error
+
 	// 订阅访问日志
 	LogSubAccess(userID, ip, userAgent string) error
 	ListSubAccessLogs(userID string, limit int) ([]SubAccessLog, error)
@@ -195,6 +200,30 @@ type Store interface {
 	DeleteAllInboundsForGroup(groupID string) error
 	UpsertGroupUserInbound(acc UserInbound) (UserInbound, error)
 	ListUserGroupsByUser(userID string) ([]string, error) // 从 user_group_members 读取 groupIDs
+}
+
+// UsageUpdate 一轮流量同步对单个用户的写入：字节为增量（原子累加），
+// 连接数/设备数为本轮快照（覆盖写），OnlineAt 非 nil 时更新。
+type UsageUpdate struct {
+	UserID           string
+	UploadDelta      int64
+	DownloadDelta    int64
+	RawUploadDelta   int64
+	RawDownloadDelta int64
+	Connections      int
+	Devices          int
+	OnlineAt         *time.Time
+}
+
+// UserNodeTraffic 一条用户-节点-日期的流量增量。
+type UserNodeTraffic struct {
+	UserID      string
+	NodeID      string
+	Date        string // YYYY-MM-DD
+	Upload      int64  // 计费流量（含节点倍率）
+	Download    int64
+	RawUpload   int64 // 实际流量（不含倍率）
+	RawDownload int64
 }
 
 // UserNodeUsage 某用户在某节点的累计流量（所有日期汇总）。

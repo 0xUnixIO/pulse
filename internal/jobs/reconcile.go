@@ -91,6 +91,9 @@ func ReconcileNodeConfigs(
 		raw    string // 节点正在跑的 xray JSON，用来看出口代际
 		skip   bool
 		errMsg string
+		// disabled 是阶段 2 与期望 hash 同一次读取得到的「应断开用户」，stateOK 表示已读取。
+		disabled []string
+		stateOK  bool
 	}
 	var candidates []nodes.Node
 	for _, n := range allNodes {
@@ -132,7 +135,7 @@ func ReconcileNodeConfigs(
 
 	// ── 阶段 2：比对 + 按需下发 ────────────────────────────────────────────
 	now := time.Now().UTC()
-	for _, chk := range checks {
+	for i, chk := range checks {
 		if ctx.Err() != nil {
 			break
 		}
@@ -144,13 +147,17 @@ func ReconcileNodeConfigs(
 		}
 		result.NodesChecked++
 
+		// 一次读取同时得到期望 hash 和阶段 3 要断开的用户，避免每节点重复读两遍。
 		mu.Lock()
-		expected, err := ComputeNodeConfigHash(ctx, chk.node.ID, userStore, ibStore, outboundStore)
+		st, err := loadNodeDesiredState(chk.node.ID, userStore, ibStore)
 		mu.Unlock()
 		if err != nil {
 			result.Errors = append(result.Errors, chk.node.ID+": expected hash: "+err.Error())
 			continue
 		}
+		expected := st.configHash()
+		checks[i].disabled = st.disabledEmails(now)
+		checks[i].stateOK = true
 		// 用户 hash 一致时，旧 JSON 仍可能缺 UseIPv4 / keepalive。
 		// 这些字段不进 hash；看 pulse.outboundEpoch，低了就下发一次。
 		staleOutbound := proxycfg.OutboundConfigStale(chk.raw)
@@ -187,16 +194,10 @@ func ReconcileNodeConfigs(
 		if ctx.Err() != nil {
 			break
 		}
-		if chk.skip || chk.client == nil {
+		if chk.skip || chk.client == nil || !chk.stateOK {
 			continue
 		}
-		mu.Lock()
-		emails, err := collectDisabledEmails(chk.node.ID, userStore, ibStore, now)
-		mu.Unlock()
-		if err != nil {
-			result.Errors = append(result.Errors, chk.node.ID+": collect disabled: "+err.Error())
-			continue
-		}
+		emails := chk.disabled
 		if len(emails) == 0 {
 			continue
 		}
@@ -214,28 +215,12 @@ func ReconcileNodeConfigs(
 	return result, nil
 }
 
-// collectDisabledEmails 收集该节点上「不应再有流量」的用户在 xray 中的 email。
+// disabledEmails 收集该节点上「不应再有流量」的用户在 xray 中的 email。
 //
 // email 形如 username@tag，与 proxycfg 下发配置时的构造保持一致，
 // 否则节点侧按 email 匹配不到连接。
-func collectDisabledEmails(
-	nodeID string,
-	userStore users.Store,
-	ibStore inbounds.InboundStore,
-	now time.Time,
-) ([]string, error) {
-	nodeInbounds, err := ibStore.ListInboundsByNode(nodeID)
-	if err != nil {
-		return nil, err
-	}
-	accesses, err := userStore.ListUserInboundsByNode(nodeID)
-	if err != nil {
-		return nil, err
-	}
-	userMap, err := userStore.GetUsersByIDs(collectUserIDs(accesses))
-	if err != nil {
-		return nil, err
-	}
+func (st nodeDesiredState) disabledEmails(now time.Time) []string {
+	nodeInbounds, accesses, userMap := st.inbounds, st.accesses, st.userMap
 
 	ibByID := make(map[string]inbounds.Inbound, len(nodeInbounds))
 	for _, ib := range nodeInbounds {
@@ -260,5 +245,5 @@ func collectDisabledEmails(
 		seen[email] = struct{}{}
 		emails = append(emails, email)
 	}
-	return emails, nil
+	return emails
 }
