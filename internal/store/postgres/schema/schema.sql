@@ -400,3 +400,9 @@ CREATE TABLE IF NOT EXISTS user_host_exclusions (
     PRIMARY KEY (user_id, host_id)
 );
 CREATE INDEX IF NOT EXISTS idx_user_host_exclusions_user ON user_host_exclusions(user_id);
+
+-- v7：按日期/时间过滤的查询索引
+CREATE INDEX IF NOT EXISTS idx_user_node_daily_usage_date_node ON user_node_daily_usage(date, node_id);
+CREATE INDEX IF NOT EXISTS idx_node_uptime_log_checked_at ON node_uptime_log(checked_at);
+CREATE INDEX IF NOT EXISTS idx_hosts_inbound_id ON hosts(inbound_id);
+CREATE INDEX IF NOT EXISTS idx_inbounds_node_id ON inbounds(node_id);

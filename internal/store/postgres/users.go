@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -393,6 +394,121 @@ func (s *UserStore) AddUserNodeTraffic(userID, nodeID, date string, upload, down
 	})
 	if err != nil {
 		return fmt.Errorf("add user node traffic: %w", err)
+	}
+	return nil
+}
+
+// ApplyUsage 用两条集合语句（而非逐用户往返）在一个事务里写入一轮流量同步结果。
+func (s *UserStore) ApplyUsage(updates []users.UsageUpdate, nodeTraffic []users.UserNodeTraffic) error {
+	if len(updates) == 0 && len(nodeTraffic) == 0 {
+		return nil
+	}
+	ctx := context.Background()
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("apply usage begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	if len(updates) > 0 {
+		sorted := append([]users.UsageUpdate(nil), updates...)
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].UserID < sorted[j].UserID })
+		n := len(sorted)
+		ids := make([]string, n)
+		up := make([]int64, n)
+		down := make([]int64, n)
+		rawUp := make([]int64, n)
+		rawDown := make([]int64, n)
+		conns := make([]int32, n)
+		devices := make([]int32, n)
+		onlineAt := make([]*string, n)
+		for i, u := range sorted {
+			ids[i] = u.UserID
+			up[i] = u.UploadDelta
+			down[i] = u.DownloadDelta
+			rawUp[i] = u.RawUploadDelta
+			rawDown[i] = u.RawDownloadDelta
+			conns[i] = int32(u.Connections)
+			devices[i] = int32(u.Devices)
+			onlineAt[i] = formatTimePtr(u.OnlineAt)
+		}
+		// SET 右侧引用的 u.* 均为更新前的值，used_bytes 因此与两列新值保持一致。
+		if _, err := tx.Exec(ctx, `
+			UPDATE users AS u SET
+			    upload_bytes       = u.upload_bytes + d.up,
+			    download_bytes     = u.download_bytes + d.down,
+			    used_bytes         = u.upload_bytes + d.up + u.download_bytes + d.down,
+			    raw_upload_bytes   = u.raw_upload_bytes + d.raw_up,
+			    raw_download_bytes = u.raw_download_bytes + d.raw_down,
+			    connections        = d.conns,
+			    devices            = d.devices,
+			    online_at          = COALESCE(d.online_at, u.online_at)
+			FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[], $6::int4[], $7::int4[], $8::text[])
+			     AS d(id, up, down, raw_up, raw_down, conns, devices, online_at)
+			WHERE u.id = d.id`,
+			ids, up, down, rawUp, rawDown, conns, devices, onlineAt,
+		); err != nil {
+			return fmt.Errorf("apply usage users: %w", err)
+		}
+	}
+
+	if len(nodeTraffic) > 0 {
+		// 同一 (user,node,date) 在一条 INSERT ... ON CONFLICT 里出现两次会报错，先合并。
+		type key struct{ user, node, date string }
+		merged := make(map[key]*users.UserNodeTraffic, len(nodeTraffic))
+		keys := make([]key, 0, len(nodeTraffic))
+		for _, t := range nodeTraffic {
+			k := key{t.UserID, t.NodeID, t.Date}
+			if m, ok := merged[k]; ok {
+				m.Upload += t.Upload
+				m.Download += t.Download
+				m.RawUpload += t.RawUpload
+				m.RawDownload += t.RawDownload
+				continue
+			}
+			cp := t
+			merged[k] = &cp
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			a, b := keys[i], keys[j]
+			if a.user != b.user {
+				return a.user < b.user
+			}
+			if a.node != b.node {
+				return a.node < b.node
+			}
+			return a.date < b.date
+		})
+		n := len(keys)
+		uids := make([]string, n)
+		nids := make([]string, n)
+		dates := make([]string, n)
+		up := make([]int64, n)
+		down := make([]int64, n)
+		rawUp := make([]int64, n)
+		rawDown := make([]int64, n)
+		for i, k := range keys {
+			m := merged[k]
+			uids[i], nids[i], dates[i] = k.user, k.node, k.date
+			up[i], down[i], rawUp[i], rawDown[i] = m.Upload, m.Download, m.RawUpload, m.RawDownload
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO user_node_daily_usage (user_id, node_id, date, upload_bytes, download_bytes, raw_upload_bytes, raw_download_bytes)
+			SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::bigint[], $5::bigint[], $6::bigint[], $7::bigint[])
+			ON CONFLICT (user_id, node_id, date) DO UPDATE SET
+			    upload_bytes       = user_node_daily_usage.upload_bytes       + excluded.upload_bytes,
+			    download_bytes     = user_node_daily_usage.download_bytes     + excluded.download_bytes,
+			    raw_upload_bytes   = user_node_daily_usage.raw_upload_bytes   + excluded.raw_upload_bytes,
+			    raw_download_bytes = user_node_daily_usage.raw_download_bytes + excluded.raw_download_bytes`,
+			uids, nids, dates, up, down, rawUp, rawDown,
+		); err != nil {
+			return fmt.Errorf("apply usage user node traffic: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("apply usage commit: %w", err)
 	}
 	return nil
 }

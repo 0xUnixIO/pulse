@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"pulse/internal/accesslogs"
 )
@@ -14,28 +15,20 @@ type AccessLogStore struct {
 	db *pgxpool.Pool
 }
 
+// Insert 用 COPY 协议批量写入：比多行 VALUES 快一个数量级，也没有 65535 个绑定参数的上限
+// （多行 VALUES 每行 10 个参数，超过 6553 行就会整批失败）。
 func (s *AccessLogStore) Insert(entries []accesslogs.Entry) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	ctx := context.Background()
-	const cols = 10
-	args := make([]any, 0, len(entries)*cols)
-	placeholders := make([]string, 0, len(entries))
-	for i, e := range entries {
-		base := i * cols
-		placeholders = append(placeholders, fmt.Sprintf(
-			"($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
-			base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8, base+9, base+10,
-		))
-		args = append(args,
-			e.NodeID, e.Username, e.SourceIP, e.SourcePort,
-			e.Destination, e.RemoteIP, e.RouteTag, e.Protocol, e.InboundTag, e.CreatedAt,
-		)
-	}
-	query := `INSERT INTO access_logs (node_id,username,source_ip,source_port,destination,remote_ip,route_tag,protocol,inbound_tag,created_at) VALUES ` +
-		strings.Join(placeholders, ",")
-	_, err := s.db.Exec(ctx, query, args...)
+	_, err := s.db.CopyFrom(context.Background(),
+		pgx.Identifier{"access_logs"},
+		[]string{"node_id", "username", "source_ip", "source_port", "destination", "remote_ip", "route_tag", "protocol", "inbound_tag", "created_at"},
+		pgx.CopyFromSlice(len(entries), func(i int) ([]any, error) {
+			e := entries[i]
+			return []any{e.NodeID, e.Username, e.SourceIP, e.SourcePort, e.Destination, e.RemoteIP, e.RouteTag, e.Protocol, e.InboundTag, e.CreatedAt}, nil
+		}),
+	)
 	if err != nil {
 		return fmt.Errorf("insert access logs: %w", err)
 	}

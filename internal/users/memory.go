@@ -324,6 +324,30 @@ func (s *MemoryStore) AddUserNodeTraffic(userID, nodeID, date string, upload, do
 	return nil
 }
 
+func (s *MemoryStore) ApplyUsage(updates []UsageUpdate, _ []UserNodeTraffic) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, up := range updates {
+		u, ok := s.users[up.UserID]
+		if !ok {
+			continue // 与 Postgres UPDATE 语义一致：已删除的用户静默跳过
+		}
+		u.UploadBytes += up.UploadDelta
+		u.DownloadBytes += up.DownloadDelta
+		u.UsedBytes = u.UploadBytes + u.DownloadBytes
+		u.RawUploadBytes += up.RawUploadDelta
+		u.RawDownloadBytes += up.RawDownloadDelta
+		u.Connections = up.Connections
+		u.Devices = up.Devices
+		if up.OnlineAt != nil {
+			t := *up.OnlineAt
+			u.OnlineAt = &t
+		}
+		s.users[up.UserID] = u
+	}
+	return nil
+}
+
 func (s *MemoryStore) ClearUserNodeDailyUsage(userID string) error {
 	return nil
 }
