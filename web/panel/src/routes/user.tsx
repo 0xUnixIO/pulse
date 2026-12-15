@@ -113,6 +113,9 @@ interface PortalImage {
 
 /* ── Constants ────────────────────────────────────────────────── */
 
+/** 订阅转换服务（ruleflow）地址，换域名只改这里 */
+const CONVERT_BASE_URL = "https://n.181112.xyz/convert";
+
 const BLUE = "#3b82f6";
 const CYAN = "#06b6d4";
 const TICK_COLOR = "#a1a1aa";
@@ -543,19 +546,19 @@ export default function UserPage() {
 
   const copyClashUrl = useCallback(() => {
     if (!info?.sub_url) return;
-    const url = `https://mnn.qzz.io/convert?template=161573365351168&url=${encodeURIComponent(info.sub_url)}`;
+    const url = `${CONVERT_BASE_URL}?template=161573365351168&url=${encodeURIComponent(info.sub_url)}`;
     copyToClipboard(url, "clash");
   }, [info?.sub_url, copyToClipboard]);
 
   const copySurgeUrl = useCallback(() => {
     if (!info?.sub_url) return;
-    const url = `https://mnn.qzz.io/convert?template=161782616067712&target=surge&url=${encodeURIComponent(info.sub_url)}`;
+    const url = `${CONVERT_BASE_URL}?template=161782616067712&target=surge&url=${encodeURIComponent(info.sub_url)}`;
     copyToClipboard(url, "surge");
   }, [info?.sub_url, copyToClipboard]);
 
   const copySingboxUrl = useCallback(() => {
     if (!info?.sub_url) return;
-    const url = `https://mnn.qzz.io/convert?template=161268503412384&target=sing-box&url=${encodeURIComponent(info.sub_url)}`;
+    const url = `${CONVERT_BASE_URL}?template=161268503412384&target=sing-box&url=${encodeURIComponent(info.sub_url)}`;
     copyToClipboard(url, "singbox");
   }, [info?.sub_url, copyToClipboard]);
 
