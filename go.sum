@@ -1,7 +1,7 @@
 code.pfad.fr/check v1.1.0 h1:GWvjdzhSEgHvEHe2uJujDcpmZoySKuHQNrZMfzfO0bE=
 code.pfad.fr/check v1.1.0/go.mod h1:NiUH13DtYsb7xp5wll0U4SXx7KhXQVCtRgdC96IPfoM=
-github.com/0xUnixIO/Xray-core v1.261010.0-anytls h1:+Pnf6w5C+R9ES0Oeem9T19Q36Sq+kjV3HccKhCxrulc=
-github.com/0xUnixIO/Xray-core v1.261010.0-anytls/go.mod h1:n7zQ6PA12GyGup3PvbINmskbem7jRxjSxYpcrqPu+IU=
+github.com/0xUnixIO/Xray-core v1.261217.0-anytls h1:82JExawCEgcBSPCbzNewbm6RjpY7dNHngoYamGSUBc0=
+github.com/0xUnixIO/Xray-core v1.261217.0-anytls/go.mod h1:n7zQ6PA12GyGup3PvbINmskbem7jRxjSxYpcrqPu+IU=
 github.com/andybalholm/brotli v1.3.0 h1:IdkhjSe/+34U+fP7FSR2Q6Poj1hnHUa2GoWmzXJd6qY=
 github.com/andybalholm/brotli v1.3.0/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
 github.com/anytls/sing-anytls v0.0.11 h1:w8e9Uj1oP3m4zxkyZDewPk0EcQbvVxb7Nn+rapEx4fc=

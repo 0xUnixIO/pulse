@@ -3,7 +3,7 @@ module pulse
 go 1.26.11
 
 require (
-	github.com/0xUnixIO/Xray-core v1.261010.0-anytls
+	github.com/0xUnixIO/Xray-core v1.261217.0-anytls
 	github.com/caddyserver/certmagic v0.25.2
 	github.com/jackc/pgx/v5 v5.9.2
 	github.com/libdns/cloudflare v0.2.2
