@@ -1,2 +1,0 @@
-# 此目录由 `make proto` 生成 .pb.go / _grpc.pb.go 文件。
-# 生成产物已加入版本控制（与 sqlcgen 一致），但本占位文件确保空目录在 clone 时存在。
