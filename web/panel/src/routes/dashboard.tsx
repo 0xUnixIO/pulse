@@ -1,918 +1,484 @@
-import { useEffect, useState, useCallback, useMemo } from "react";
+import * as React from "react"
+import { Link } from "@tanstack/react-router"
 import {
-  AreaChart,
-  Area,
-  BarChart,
-  Bar,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip as RechartsTooltip,
-  ResponsiveContainer,
-  Legend,
-} from "recharts";
-import {
-  Card,
-  CardHeader,
-  CardTitle,
-  CardContent,
-  Button,
-} from "@/components/ui";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
-import { api } from "@/lib/api";
-import { useAuthErrorHandler } from "@/hooks/useAuthErrorHandler";
-import { formatBytes, formatBytesCompact } from "@/lib/format";
-import type { Summary, NodePeriodStat, TodayUserStat, TodayNodeStat } from "@/lib/types";
+  CalendarClockIcon,
+  ChartLineIcon,
+  CircleCheckIcon,
+  ExternalLinkIcon,
+  LifeBuoyIcon,
+  RotateCwIcon,
+  ServerOffIcon,
+  UsersIcon,
+} from "lucide-react"
 
-// ── Color constants ──────────────────────────────────────────────
-const BLUE = "#3b82f6";
-const CYAN = "#06b6d4";
-const PURPLE = "#8b5cf6";
-const AMBER = "#f59e0b";
-const EMERALD = "#10b981";
-const GRID_COLOR = "#333";
-const TICK_COLOR = "#a1a1aa";
+import { LoadError } from "@/components/load-error"
+import { nodeState, toneText } from "@/components/nodes/node-api"
+import { Page, PageHeader } from "@/components/page"
+import { StatusBadge } from "@/components/status-badge"
+import { Button } from "@/components/ui/button"
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Progress } from "@/components/ui/progress"
+import { Skeleton } from "@/components/ui/skeleton"
+import { useAuthErrorHandler } from "@/hooks/useAuthErrorHandler"
+import { api } from "@/lib/api"
+import { daysUntil, expiryLabel, formatBytes, formatDate, formatDateTime, formatNodePrice, formatRelative } from "@/lib/format"
+import { cn } from "@/lib/utils"
+import type { Node, NodesResponse, Summary, User, UsersResponse } from "@/lib/types"
 
-// ── Custom tooltip ───────────────────────────────────────────────
-function TrafficTooltip({ active, payload, label }: any) {
-  if (!active || !payload?.length) return null;
+/** 机器提前这么多天提醒续费（要留出付款时间）。 */
+const NODE_RENEW_DAYS = 14
+/** 用户提前这么多天提醒（和后端 expiring_users_count 一致）。 */
+const USER_EXPIRE_DAYS = 7
+/** 流量用到这个比例算"快用完"。 */
+const QUOTA_WARN = 0.9
+/** 每组最多列这么多条，其余给个"还有 N 个"。 */
+const LIST_MAX = 6
+const REFRESH_MS = 60_000
+
+type Ticket = { id: string; username: string; title: string; status: string; updated_at: string }
+
+type Result<T> = { ok: true; data: T } | { ok: false; error: string }
+type Data = { stats: Result<Summary>; nodes: Result<Node[]>; users: Result<User[]>; tickets: Result<Ticket[]> }
+
+export default function DashboardPage() {
+  const onAuthError = useAuthErrorHandler()
+  const [data, setData] = React.useState<Data | null>(null)
+  const [refreshing, setRefreshing] = React.useState(false)
+
+  const load = React.useCallback(async () => {
+    setRefreshing(true)
+    const wrap = async <T,>(p: Promise<T>): Promise<Result<T>> => {
+      try {
+        return { ok: true, data: await p }
+      } catch (e) {
+        if (onAuthError(e)) throw e
+        return { ok: false, error: e instanceof Error ? e.message : "加载失败" }
+      }
+    }
+    try {
+      const [stats, nodes, users, tickets] = await Promise.all([
+        wrap(api.get<Summary>("/stats")),
+        wrap(api.get<NodesResponse>("/nodes").then((r) => r.nodes)),
+        wrap(api.get<UsersResponse>("/users").then((r) => r.users.filter((u) => !u.is_admin))),
+        wrap(api.get<{ tickets: Ticket[] }>("/tickets").then((r) => r.tickets)),
+      ])
+      setData({ stats, nodes, users, tickets })
+    } catch {
+      // 登录失效，已跳转
+    } finally {
+      setRefreshing(false)
+    }
+  }, [onAuthError])
+
+  React.useEffect(() => {
+    load()
+    const t = setInterval(load, REFRESH_MS)
+    return () => clearInterval(t)
+  }, [load])
+
+  const grafana = data?.stats.ok ? data.stats.data.grafana_url : ""
+  // 四个接口全挂了才整页报错；只挂一部分时各卡片自己显示
+  const fatal = data && !data.stats.ok && !data.nodes.ok && !data.users.ok && !data.tickets.ok ? data.stats.error : null
+
   return (
-    <div className="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-2 text-xs shadow-xl">
-      <p className="mb-1 font-medium text-[hsl(var(--foreground))]">{label}</p>
-      {payload.map((entry: any) => (
-        <p key={entry.dataKey} style={{ color: entry.color }}>
-          {entry.name}: {formatBytes(entry.value)}
-        </p>
-      ))}
-    </div>
-  );
+    <Page>
+      <PageHeader
+        title="仪表盘"
+        description="今天需要处理的事。流量曲线和三网延迟在 Grafana 里看。"
+        actions={
+          <>
+            <Button variant="outline" onClick={load} disabled={refreshing}>
+              <RotateCwIcon data-icon="inline-start" className={refreshing ? "animate-spin" : undefined} />
+              刷新
+            </Button>
+            {grafana ? (
+              <Button variant="outline" nativeButton={false} render={<a href={grafana} target="_blank" rel="noopener noreferrer" />}>
+                <ChartLineIcon data-icon="inline-start" />
+                流量图表
+                <ExternalLinkIcon data-icon="inline-end" className="text-muted-foreground" />
+                <span className="sr-only">（在 Grafana 中打开）</span>
+              </Button>
+            ) : null}
+          </>
+        }
+      />
+
+      {fatal ? (
+        <LoadError message={fatal} onRetry={load} />
+      ) : (
+        <>
+          <Overview data={data} />
+          <div className="grid gap-4 lg:grid-cols-2">
+            <RenewCard nodes={data?.nodes} />
+            <OfflineCard nodes={data?.nodes} />
+            <TicketsCard tickets={data?.tickets} />
+            <UsersCard users={data?.users} />
+          </div>
+        </>
+      )}
+    </Page>
+  )
 }
 
-function BytesTooltip({ active, payload, label }: any) {
-  if (!active || !payload?.length) return null;
+// ── 顶部几个数 ─────────────────────────────────────────────────────
+
+function Overview({ data }: { data: Data | null }) {
+  const stats = data?.stats.ok ? data.stats.data : null
+  const users = data?.users.ok ? data.users.data : null
+  const nodes = data?.nodes.ok ? data.nodes.data : null
+  const tickets = data?.tickets.ok ? data.tickets.data : null
+
+  // 用户按状态数，直接用用户列表（后端 /v1/stats 的用户数把管理员也算进去了）
+  const by = (s: string) => users?.filter((u) => (u.effective_status ?? u.status) === s).length ?? 0
+  const enabled = nodes?.filter((n) => !n.disabled) ?? []
+  const online = enabled.filter((n) => n.online).length
+  const open = tickets?.filter((t) => t.status === "open").length ?? stats?.open_tickets_count
+
   return (
-    <div className="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--card))] px-3 py-2 text-xs shadow-xl">
-      <p className="mb-1 font-medium text-[hsl(var(--foreground))]">{label}</p>
-      {payload.map((entry: any) => (
-        <p key={entry.dataKey} style={{ color: entry.color }}>
-          {entry.name}: {formatBytes(entry.value)}
-        </p>
-      ))}
+    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <Tile
+        to="/panel/users"
+        search={{ status: "active" }}
+        label="正常用户"
+        value={users ? by("active") : null}
+        detail={users ? `共 ${users.length} · 过期 ${by("expired")} · 超额 ${by("limited")} · 停用 ${by("disabled")}` : null}
+      />
+      <Tile
+        to="/panel/users"
+        label="在线用户"
+        value={stats ? stats.online_users_count : null}
+        detail={stats ? `${stats.total_connections} 个连接 · ${stats.total_devices} 台设备` : null}
+      />
+      <Tile
+        to="/panel/nodes"
+        label="在线节点"
+        value={nodes ? `${online} / ${enabled.length}` : null}
+        detail={nodes ? (enabled.length - online ? `${enabled.length - online} 台离线` : "全部在线") : null}
+        tone={nodes && enabled.length - online ? "destructive" : undefined}
+      />
+      <Tile
+        to="/panel/tickets"
+        label="待回复工单"
+        value={open ?? null}
+        detail={open == null ? null : open ? "用户在等回复" : "都处理完了"}
+        tone={open ? "warning" : undefined}
+      />
     </div>
-  );
+  )
 }
 
-// ── Skeleton card ────────────────────────────────────────────────
-function SkeletonCard() {
+function Tile({
+  to,
+  search,
+  label,
+  value,
+  detail,
+  tone,
+}: {
+  to: "/panel/users" | "/panel/nodes" | "/panel/tickets"
+  search?: { status?: "active" }
+  label: string
+  value: React.ReactNode
+  detail: React.ReactNode
+  tone?: "warning" | "destructive"
+}) {
+  return (
+    <Link
+      to={to}
+      search={search}
+      className="rounded-xl bg-card p-3 ring-1 ring-foreground/10 transition-colors outline-none hover:bg-muted/50 focus-visible:ring-3 focus-visible:ring-ring/50"
+    >
+      <p className="text-sm text-muted-foreground">{label}</p>
+      {value === null ? (
+        <>
+          <Skeleton className="mt-1.5 h-7 w-16" />
+          <Skeleton className="mt-1.5 h-4 w-28" />
+        </>
+      ) : (
+        <>
+          <p className="mt-0.5 text-2xl font-semibold tabular-nums">{value}</p>
+          <p className={cn("truncate text-xs text-muted-foreground", tone && toneText[tone])}>{detail}</p>
+        </>
+      )}
+    </Link>
+  )
+}
+
+// ── 需要处理的事 ──────────────────────────────────────────────────
+
+function Section({
+  icon: Icon,
+  title,
+  description,
+  to,
+  linkText,
+  result,
+  children,
+}: {
+  icon: React.ComponentType<{ className?: string }>
+  title: string
+  description: string
+  to: "/panel/users" | "/panel/nodes" | "/panel/tickets"
+  linkText: string
+  result: Result<unknown> | undefined
+  children: React.ReactNode
+}) {
   return (
     <Card>
-      <CardHeader className="pb-2">
-        <div className="h-4 w-20 animate-pulse rounded bg-[hsl(var(--muted))]" />
-      </CardHeader>
-      <CardContent>
-        <div className="h-8 w-24 animate-pulse rounded bg-[hsl(var(--muted))]" />
-        <div className="mt-2 h-3 w-32 animate-pulse rounded bg-[hsl(var(--muted))]" />
-      </CardContent>
-    </Card>
-  );
-}
-
-function SkeletonChart({ className }: { className?: string }) {
-  return (
-    <Card className={className}>
       <CardHeader>
-        <div className="h-4 w-32 animate-pulse rounded bg-[hsl(var(--muted))]" />
+        <CardTitle className="flex items-center gap-2">
+          <Icon className="size-4 text-muted-foreground" />
+          {title}
+        </CardTitle>
+        <CardDescription>{description}</CardDescription>
+        <CardAction>
+          <Button variant="ghost" size="sm" nativeButton={false} render={<Link to={to} />}>
+            {linkText}
+          </Button>
+        </CardAction>
       </CardHeader>
       <CardContent>
-        <div className="h-72 w-full animate-pulse rounded-lg bg-[hsl(var(--muted))]" />
+        {!result ? (
+          <div className="flex flex-col gap-2">
+            <Skeleton className="h-5 w-full" />
+            <Skeleton className="h-5 w-2/3" />
+          </div>
+        ) : !result.ok ? (
+          <p className="text-sm text-destructive" role="alert">
+            加载失败：{result.error}
+          </p>
+        ) : (
+          children
+        )}
       </CardContent>
     </Card>
-  );
+  )
 }
 
-// ── Node status type ─────────────────────────────────────────────
-type NodeStatusValue = "online" | "offline" | "loading";
-
-// ── Main page ────────────────────────────────────────────────────
-export default function DashboardPage() {
-  const handleAuthError = useAuthErrorHandler();
-  const [data, setData] = useState<Summary | null>(null);
-  const [days, setDays] = useState(7);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [nodeStatuses, setNodeStatuses] = useState<Map<string, NodeStatusValue>>(new Map());
-  const [trafficMode, setTrafficMode] = useState<"actual" | "billed">("actual");
-
-  const fetchData = useCallback((d: number) => {
-    setLoading(true);
-    setError(null);
-    api
-      .get<Summary>(`/stats?days=${d}`)
-      .then(setData)
-      .catch((err) => {
-        if (handleAuthError(err)) return;
-        setError(err instanceof Error ? err.message : "加载失败");
-      })
-      .finally(() => setLoading(false));
-  }, [handleAuthError]);
-
-  useEffect(() => {
-    fetchData(days);
-  }, [days, fetchData]);
-
-  // ── Check node runtime statuses ─────────────────────────────
-  useEffect(() => {
-    const nodes = data?.node_stats;
-    if (!nodes || nodes.length === 0) return;
-
-    const initial = new Map<string, NodeStatusValue>();
-    nodes.forEach((n) => initial.set(n.id, "loading"));
-    setNodeStatuses(new Map(initial));
-
-    nodes.forEach((node) => {
-      api
-        .get<any>(`/nodes/${node.id}/runtime/status`)
-        .then(() => {
-          setNodeStatuses((prev) => {
-            const next = new Map(prev);
-            next.set(node.id, "online");
-            return next;
-          });
-        })
-        .catch(() => {
-          setNodeStatuses((prev) => {
-            const next = new Map(prev);
-            next.set(node.id, "offline");
-            return next;
-          });
-        });
-    });
-  }, [data?.node_stats]);
-
-  const daysOptions = data?.days_options ?? [7, 14, 30];
-
-  // Prepare top users in descending order for horizontal bar
-  const topUsersData = useMemo(() => {
-    if (!data?.top_users) return [];
-    return [...data.top_users].reverse();
-  }, [data?.top_users]);
-
-  // ── Error state ──────────────────────────────────────────────
-  if (error && !data) {
-    return (
-      <div className="flex h-full items-center justify-center p-8">
-        <Card className="max-w-md w-full">
-          <CardContent className="pt-6 text-center">
-            <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-red-500/10 text-red-500">
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-6 w-6">
-                <circle cx="12" cy="12" r="10" />
-                <line x1="12" y1="8" x2="12" y2="12" />
-                <line x1="12" y1="16" x2="12.01" y2="16" />
-              </svg>
-            </div>
-            <p className="mb-1 font-semibold text-[hsl(var(--foreground))]">加载失败</p>
-            <p className="mb-4 text-sm text-[hsl(var(--muted-foreground))]">{error}</p>
-            <Button onClick={() => fetchData(days)} size="sm">
-              重试
-            </Button>
-          </CardContent>
-        </Card>
-      </div>
-    );
-  }
-
-  // ── Loading skeleton ─────────────────────────────────────────
-  if (loading && !data) {
-    return (
-      <div className="space-y-6 p-4 sm:p-6 lg:p-8">
-        <div className="flex items-center justify-between">
-          <div className="h-8 w-32 animate-pulse rounded bg-[hsl(var(--muted))]" />
-          <div className="h-9 w-60 animate-pulse rounded-lg bg-[hsl(var(--muted))]" />
-        </div>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
-          {Array.from({ length: 6 }).map((_, i) => (
-            <SkeletonCard key={i} />
-          ))}
-        </div>
-        <SkeletonChart />
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <SkeletonChart />
-          <SkeletonChart />
-        </div>
-      </div>
-    );
-  }
-
+/** 没有要处理的事时的一行字。 */
+function AllClear({ children }: { children: React.ReactNode }) {
   return (
-    <div className="space-y-6 p-4 sm:p-6 lg:p-8">
-      {/* Header + time range */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <h1 className="text-2xl font-bold text-[hsl(var(--foreground))]">
-          仪表盘
-        </h1>
+    <p className="flex items-center gap-2 text-sm text-muted-foreground">
+      <CircleCheckIcon className="size-4 text-success" aria-hidden />
+      {children}
+    </p>
+  )
+}
 
-        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[hsl(var(--muted))] p-1">
-          {daysOptions.map((opt) => (
-            <Button
-              key={opt}
-              variant={days === opt ? "default" : "ghost"}
-              size="sm"
-              onClick={() => setDays(opt)}
-              className={
-                days === opt
-                  ? ""
-                  : "text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
-              }
-            >
-              {opt}天
-            </Button>
-          ))}
-        </div>
-      </div>
+function More({ n }: { n: number }) {
+  return n > 0 ? <li className="pt-1 text-sm text-muted-foreground">还有 {n} 个</li> : null
+}
 
-      {/* Error banner (non-blocking, when we have stale data) */}
-      {error && data && (
-        <div className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2 text-sm text-red-400">
-          <span>刷新失败: {error}</span>
-          <Button variant="ghost" size="sm" onClick={() => fetchData(days)} className="ml-auto h-7 text-xs">
-            重试
-          </Button>
-        </div>
-      )}
-
-      {/* ── Stats cards ───────────────────────────────────────── */}
-      {data && (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
-          {/* Total users */}
-          <Card className="p-3">
-            <div className="flex items-center justify-between gap-2 mb-1">
-              <span className="flex items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))]">
-                <UsersIcon className="h-3.5 w-3.5" />总用户
-              </span>
-              <span className="text-xl font-bold">{data.users_count.toLocaleString()}</span>
-            </div>
-            <p className="text-xs text-[hsl(var(--muted-foreground))]">
-              活跃 {data.active_users_count} · 禁用 {data.disabled_users_count} · 过期 {data.expired_users_count} · 超限 {data.limited_users_count}
-            </p>
-          </Card>
-
-          {/* Online users */}
-          <Card className="p-3">
-            <div className="flex items-center justify-between gap-2 mb-1">
-              <span className="flex items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))]">
-                <OnlineIcon className="h-3.5 w-3.5" />在线用户
-              </span>
-              <span className="text-xl font-bold">{data.online_users_count.toLocaleString()}</span>
-            </div>
-          </Card>
-
-          {/* Total traffic */}
-          <Card className="p-3">
-            <div className="flex items-center justify-between gap-2 mb-1">
-              <button
-                className="flex items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] transition-colors cursor-pointer select-none"
-                onClick={() => setTrafficMode(m => m === "actual" ? "billed" : "actual")}
-                title="点击切换实际带宽 / 计费流量"
-              >
-                <TrafficIcon className="h-3.5 w-3.5" />
-                {trafficMode === "actual" ? "实际带宽" : "计费流量"}
-                <span className="opacity-50">⇄</span>
-              </button>
-              <span className="text-xl font-bold">
-                {formatBytes(trafficMode === "actual" ? data.total_used_bytes : data.total_billed_used_bytes)}
-              </span>
-            </div>
-            <p className="text-xs text-[hsl(var(--muted-foreground))]">
-              {trafficMode === "actual" ? (
-                <>
-                  <span className="text-[#3b82f6]">↑ {formatBytes(data.total_upload_bytes)}</span>
-                  {" · "}
-                  <span className="text-[#06b6d4]">↓ {formatBytes(data.total_download_bytes)}</span>
-                </>
-              ) : (
-                <>
-                  <span className="text-[#3b82f6]">↑ {formatBytes(data.total_billed_upload_bytes)}</span>
-                  {" · "}
-                  <span className="text-[#06b6d4]">↓ {formatBytes(data.total_billed_download_bytes)}</span>
-                </>
-              )}
-            </p>
-          </Card>
-
-          {/* Nodes */}
-          <Card className="p-3">
-            <div className="flex items-center justify-between gap-2 mb-1">
-              <span className="flex items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))]">
-                <ServerIcon className="h-3.5 w-3.5" />节点
-              </span>
-              <span className="text-xl font-bold">{data.nodes_count}</span>
-            </div>
-            <p className="text-xs text-[hsl(var(--muted-foreground))]">在线节点</p>
-          </Card>
-
-          {/* Today traffic */}
-          {(() => {
-            const todayUp = (data.today_node_stats ?? []).reduce((s, n) => s + n.upload_bytes, 0);
-            const todayDown = (data.today_node_stats ?? []).reduce((s, n) => s + n.download_bytes, 0);
+function RenewCard({ nodes }: { nodes: Result<Node[]> | undefined }) {
+  const due = nodes?.ok
+    ? nodes.data
+        .filter((n) => !n.disabled && n.expire_at)
+        .map((n) => ({ n, days: daysUntil(n.expire_at) ?? Infinity }))
+        .filter((x) => x.days <= NODE_RENEW_DAYS)
+        .sort((a, b) => a.days - b.days)
+    : []
+  return (
+    <Section
+      icon={CalendarClockIcon}
+      title="机器续费"
+      description={`已过期和 ${NODE_RENEW_DAYS} 天内到期的机器`}
+      to="/panel/nodes"
+      linkText="全部节点"
+      result={nodes}
+    >
+      {due.length === 0 ? (
+        <AllClear>{NODE_RENEW_DAYS} 天内没有要续费的机器</AllClear>
+      ) : (
+        <ul className="divide-y">
+          {due.slice(0, LIST_MAX).map(({ n }) => {
+            const exp = expiryLabel(n.expire_at)
+            const price = formatNodePrice(n)
             return (
-              <Card className="p-3">
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <span className="flex items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))]">
-                    <TrafficIcon className="h-3.5 w-3.5" />今日流量
-                  </span>
-                  <span className="text-xl font-bold">{formatBytes(todayUp + todayDown)}</span>
-                </div>
-                <p className="text-xs text-[hsl(var(--muted-foreground))]">
-                  <span className="text-[#3b82f6]">↑ {formatBytes(todayUp)}</span>
-                  {" · "}
-                  <span className="text-[#06b6d4]">↓ {formatBytes(todayDown)}</span>
-                </p>
-              </Card>
-            );
-          })()}
+              <li key={n.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm first:pt-0 last:pb-0">
+                <Link to="/panel/nodes/$nodeId" params={{ nodeId: n.id }} className="min-w-0 truncate font-medium underline-offset-4 hover:underline">
+                  {n.name}
+                </Link>
+                <span className={cn("whitespace-nowrap", toneText[exp.tone])} title={`${formatDate(n.expire_at)} 到期`}>
+                  {exp.text}
+                </span>
+                {price ? <span className="text-muted-foreground tabular-nums">{price}</span> : null}
+                {n.panel_url ? (
+                  <a
+                    href={n.panel_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="ml-auto inline-flex items-center gap-1 text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                  >
+                    去续费
+                    <ExternalLinkIcon className="size-3.5" aria-hidden />
+                    <span className="sr-only">（打开 {n.name} 的服务商控制台）</span>
+                  </a>
+                ) : null}
+              </li>
+            )
+          })}
+          <More n={due.length - LIST_MAX} />
+        </ul>
+      )}
+    </Section>
+  )
+}
 
-          {/* Pending tickets */}
-          <Card className="p-3">
-            <div className="flex items-center justify-between gap-2 mb-1">
-              <span className="flex items-center gap-1.5 text-xs text-[hsl(var(--muted-foreground))]">
-                <TicketIcon className="h-3.5 w-3.5" />待处理工单
+function OfflineCard({ nodes }: { nodes: Result<Node[]> | undefined }) {
+  const offline = nodes?.ok ? nodes.data.filter((n) => !n.disabled && !n.online) : []
+  return (
+    <Section icon={ServerOffIcon} title="离线节点" description="已启用但没连上面板的节点" to="/panel/nodes" linkText="全部节点" result={nodes}>
+      {offline.length === 0 ? (
+        <AllClear>{nodes?.ok && nodes.data.length === 0 ? "还没有节点" : "启用的节点都在线"}</AllClear>
+      ) : (
+        <ul className="flex flex-wrap gap-x-4 gap-y-2">
+          {offline.map((n) => {
+            const s = nodeState(n)
+            return (
+              <li key={n.id} className="inline-flex items-center gap-1.5 text-sm">
+                <Link to="/panel/nodes/$nodeId" params={{ nodeId: n.id }} className="font-medium underline-offset-4 hover:underline">
+                  {n.name}
+                </Link>
+                <StatusBadge tone={s.tone} className="text-xs text-muted-foreground">
+                  {s.text}
+                </StatusBadge>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </Section>
+  )
+}
+
+function TicketsCard({ tickets }: { tickets: Result<Ticket[]> | undefined }) {
+  const open = tickets?.ok ? tickets.data.filter((t) => t.status === "open") : []
+  return (
+    <Section icon={LifeBuoyIcon} title="待回复工单" description="用户发了消息、还没回复的工单" to="/panel/tickets" linkText="全部工单" result={tickets}>
+      {open.length === 0 ? (
+        <AllClear>没有待回复的工单</AllClear>
+      ) : (
+        <ul className="divide-y">
+          {open.slice(0, LIST_MAX).map((t) => (
+            <li key={t.id} className="flex items-baseline gap-3 py-2 text-sm first:pt-0 last:pb-0">
+              <Link to="/panel/tickets" search={{ id: t.id }} className="min-w-0 flex-1 truncate font-medium underline-offset-4 hover:underline">
+                {t.title || "（无标题）"}
+              </Link>
+              <span className="shrink-0 text-muted-foreground">{t.username}</span>
+              <span className="shrink-0 text-xs text-muted-foreground" title={formatDateTime(t.updated_at)}>
+                {formatRelative(t.updated_at)}
               </span>
-              <span className="text-xl font-bold">{(data.open_tickets_count ?? 0).toLocaleString()}</span>
-            </div>
-            <p className="text-xs text-[hsl(var(--muted-foreground))]">未回复工单数</p>
-          </Card>
-        </div>
+            </li>
+          ))}
+          <More n={open.length - LIST_MAX} />
+        </ul>
       )}
-
-      {/* ── Alerts section ────────────────────────────────────── */}
-      {data && (data.expiring_users_count > 0 || data.expired_users_count > 0 || data.limited_users_count > 0) && (
-        <div className="flex flex-wrap gap-3">
-          {data.expiring_users_count > 0 && (
-            <div className="flex items-center gap-2 rounded-lg border border-yellow-500/20 bg-yellow-500/5 px-3 py-2">
-              <ClockIcon className="h-4 w-4 text-yellow-500" />
-              <span className="text-sm font-semibold text-yellow-600">{data.expiring_users_count}</span>
-              <span className="text-sm text-[hsl(var(--muted-foreground))]">即将过期</span>
-            </div>
-          )}
-          {data.expired_users_count > 0 && (
-            <div className="flex items-center gap-2 rounded-lg border border-red-500/20 bg-red-500/5 px-3 py-2">
-              <AlertIcon className="h-4 w-4 text-red-500" />
-              <span className="text-sm font-semibold text-red-600">{data.expired_users_count}</span>
-              <span className="text-sm text-[hsl(var(--muted-foreground))]">已过期</span>
-            </div>
-          )}
-          {data.limited_users_count > 0 && (
-            <div className="flex items-center gap-2 rounded-lg border border-orange-500/20 bg-orange-500/5 px-3 py-2">
-              <BarChartIcon className="h-4 w-4 text-orange-500" />
-              <span className="text-sm font-semibold text-orange-600">{data.limited_users_count}</span>
-              <span className="text-sm text-[hsl(var(--muted-foreground))]">流量超限</span>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* ── Node status indicators ────────────────────────────── */}
-      {data?.node_stats && data.node_stats.length > 0 && (
-        <Card>
-          <CardContent className="pt-6">
-            <p className="text-sm font-medium text-[hsl(var(--muted-foreground))] mb-3">节点状态</p>
-            <div className="flex flex-wrap gap-3">
-              {data.node_stats.map((node) => {
-                const status = nodeStatuses.get(node.id);
-                return (
-                  <div
-                    key={node.id}
-                    className="flex items-center gap-2 rounded-md border border-[hsl(var(--border))] px-3 py-1.5"
-                  >
-                    <span
-                      className={`h-2 w-2 rounded-full ${
-                        status === "online"
-                          ? "bg-green-500"
-                          : status === "offline"
-                            ? "bg-red-500"
-                            : "bg-gray-400 animate-pulse"
-                      }`}
-                    />
-                    <span className="text-sm text-[hsl(var(--foreground))]">{node.name}</span>
-                  </div>
-                );
-              })}
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* ── Daily traffic area chart ──────────────────────────── */}
-      {data?.daily_traffic && data.daily_traffic.length > 0 && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-sm font-medium text-[hsl(var(--muted-foreground))]">
-              每日流量
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="h-80">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart
-                  data={data.daily_traffic}
-                  margin={{ top: 8, right: 8, left: 0, bottom: 0 }}
-                >
-                  <defs>
-                    <linearGradient id="gradUpload" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor={BLUE} stopOpacity={0.3} />
-                      <stop offset="95%" stopColor={BLUE} stopOpacity={0} />
-                    </linearGradient>
-                    <linearGradient id="gradDownload" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor={CYAN} stopOpacity={0.3} />
-                      <stop offset="95%" stopColor={CYAN} stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke={GRID_COLOR} vertical={false} />
-                  <XAxis
-                    dataKey="Label"
-                    tick={{ fill: TICK_COLOR, fontSize: 12 }}
-                    axisLine={{ stroke: GRID_COLOR }}
-                    tickLine={false}
-                  />
-                  <YAxis
-                    tick={{ fill: TICK_COLOR, fontSize: 12 }}
-                    axisLine={false}
-                    tickLine={false}
-                    tickFormatter={formatBytesCompact}
-                    width={64}
-                  />
-                  <RechartsTooltip content={<TrafficTooltip />} cursor={{ fill: "hsl(var(--muted) / 0.3)" }} />
-                  <Legend
-                    iconType="circle"
-                    wrapperStyle={{ fontSize: 12, color: TICK_COLOR }}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="UploadBytes"
-                    name="上传"
-                    stroke={BLUE}
-                    strokeWidth={2}
-                    fill="url(#gradUpload)"
-                    stackId="traffic"
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="DownloadBytes"
-                    name="下载"
-                    stroke={CYAN}
-                    strokeWidth={2}
-                    fill="url(#gradDownload)"
-                    stackId="traffic"
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* ── Two-column: Node traffic + Top users ──────────────── */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {/* Node traffic distribution */}
-        {data?.node_combined_stats && data.node_combined_stats.length > 0 && (
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-sm font-medium text-[hsl(var(--muted-foreground))]">
-                节点流量分布（实际流量）
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className="h-72">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={data.node_combined_stats}
-                    margin={{ top: 8, right: 8, left: 0, bottom: 0 }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" stroke={GRID_COLOR} vertical={false} />
-                    <XAxis
-                      dataKey="name"
-                      tick={{ fill: TICK_COLOR, fontSize: 11 }}
-                      axisLine={{ stroke: GRID_COLOR }}
-                      tickLine={false}
-                      interval={0}
-                      angle={data.node_combined_stats.length > 6 ? -30 : 0}
-                      textAnchor={data.node_combined_stats.length > 6 ? "end" : "middle"}
-                      height={data.node_combined_stats.length > 6 ? 60 : 30}
-                    />
-                    <YAxis
-                      tick={{ fill: TICK_COLOR, fontSize: 12 }}
-                      axisLine={false}
-                      tickLine={false}
-                      tickFormatter={formatBytesCompact}
-                      width={64}
-                    />
-                    <RechartsTooltip content={<BytesTooltip />} cursor={{ fill: "hsl(var(--muted) / 0.3)" }} />
-                    <Legend
-                      iconType="circle"
-                      wrapperStyle={{ fontSize: 12, color: TICK_COLOR }}
-                    />
-                    <Bar
-                      dataKey="period_upload_bytes"
-                      name="上传"
-                      fill={PURPLE}
-                      radius={[4, 4, 0, 0]}
-                      stackId="node"
-                    />
-                    <Bar
-                      dataKey="period_download_bytes"
-                      name="下载"
-                      fill={AMBER}
-                      radius={[4, 4, 0, 0]}
-                      stackId="node"
-                    />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </CardContent>
-          </Card>
-        )}
-
-        {/* Top users */}
-        {topUsersData.length > 0 && (
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-sm font-medium text-[hsl(var(--muted-foreground))]">
-                流量排行
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className="h-72">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={topUsersData}
-                    layout="vertical"
-                    margin={{ top: 8, right: 8, left: 0, bottom: 0 }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" stroke={GRID_COLOR} horizontal={false} />
-                    <XAxis
-                      type="number"
-                      tick={{ fill: TICK_COLOR, fontSize: 12 }}
-                      axisLine={{ stroke: GRID_COLOR }}
-                      tickLine={false}
-                      tickFormatter={formatBytesCompact}
-                    />
-                    <YAxis
-                      type="category"
-                      dataKey="Username"
-                      tick={{ fill: TICK_COLOR, fontSize: 11 }}
-                      axisLine={false}
-                      tickLine={false}
-                      width={80}
-                    />
-                    <RechartsTooltip content={<BytesTooltip />} cursor={{ fill: "hsl(var(--muted) / 0.3)" }} />
-                    <Bar
-                      dataKey="UsedBytes"
-                      name="已用流量"
-                      fill={CYAN}
-                      radius={[0, 4, 4, 0]}
-                      barSize={16}
-                    />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </CardContent>
-          </Card>
-        )}
-      </div>
-
-      {/* ── Today's traffic breakdown ─────────────────────────── */}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <TodayTrafficCard
-          title="今日节点流量（实际流量）"
-          items={(data?.today_node_stats ?? [])
-            .filter((n) => n.total_bytes > 0)
-            .sort((a, b) => b.total_bytes - a.total_bytes)
-            .map((n) => ({ key: n.id, label: n.name, total: n.total_bytes, drilldown: { type: "node" as const, id: n.id, name: n.name } }))}
-        />
-        <TodayTrafficCard
-          title="今日用户流量（计费流量）"
-          items={(data?.today_user_stats ?? [])
-            .filter((u) => u.total_bytes > 0)
-            .map((u) => ({ key: u.username, label: u.username, total: u.total_bytes, drilldown: { type: "user" as const, username: u.username } }))}
-        />
-      </div>
-
-      {/* ── Quick access ─────────────────────────────────────── */}
-      <Card>
-        <CardHeader className="pb-3">
-          <p className="text-sm font-medium text-[hsl(var(--muted-foreground))]">快捷入口</p>
-        </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-            <a
-              href="/stat"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-3 rounded-lg border border-[hsl(var(--border))] px-4 py-3 text-sm transition-colors hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--accent-foreground))]"
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]">
-                <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
-              </svg>
-              <span>状态页</span>
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="ml-auto h-3 w-3 shrink-0 text-[hsl(var(--muted-foreground))]">
-                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-                <polyline points="15 3 21 3 21 9" />
-                <line x1="10" y1="14" x2="21" y2="3" />
-              </svg>
-            </a>
-            <a
-              href="/shop"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-3 rounded-lg border border-[hsl(var(--border))] px-4 py-3 text-sm transition-colors hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--accent-foreground))]"
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4 shrink-0 text-[hsl(var(--muted-foreground))]">
-                <circle cx="9" cy="21" r="1" /><circle cx="20" cy="21" r="1" />
-                <path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6" />
-              </svg>
-              <span>商店</span>
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="ml-auto h-3 w-3 shrink-0 text-[hsl(var(--muted-foreground))]">
-                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-                <polyline points="15 3 21 3 21 9" />
-                <line x1="10" y1="14" x2="21" y2="3" />
-              </svg>
-            </a>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* ── Loading overlay for refetch ───────────────────────── */}
-      {loading && data && (
-        <div className="pointer-events-none fixed inset-0 z-50 flex items-start justify-center pt-20">
-          <div className="pointer-events-auto flex items-center gap-2 rounded-full bg-[hsl(var(--card))] px-4 py-2 text-sm shadow-lg border border-[hsl(var(--border))]">
-            <SpinnerIcon className="h-4 w-4 animate-spin text-[hsl(var(--muted-foreground))]" />
-            <span className="text-[hsl(var(--muted-foreground))]">加载中…</span>
-          </div>
-        </div>
-      )}
-    </div>
-  );
+    </Section>
+  )
 }
 
-/* ── Inline SVG icon components ──────────────────────────────── */
-
-function UsersIcon(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
-      <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-      <circle cx="9" cy="7" r="4" />
-      <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
-      <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-    </svg>
-  );
-}
-
-function OnlineIcon(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
-      <path d="M5 12.55a11 11 0 0 1 14.08 0" />
-      <path d="M1.42 9a16 16 0 0 1 21.16 0" />
-      <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
-      <circle cx="12" cy="20" r="1" />
-    </svg>
-  );
-}
-
-function TrafficIcon(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
-      <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-    </svg>
-  );
-}
-
-function ServerIcon(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
-      <rect x="2" y="2" width="20" height="8" rx="2" ry="2" />
-      <rect x="2" y="14" width="20" height="8" rx="2" ry="2" />
-      <line x1="6" y1="6" x2="6.01" y2="6" />
-      <line x1="6" y1="18" x2="6.01" y2="18" />
-    </svg>
-  );
-}
-
-function ClockIcon(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
-      <circle cx="12" cy="12" r="10" />
-      <polyline points="12 6 12 12 16 14" />
-    </svg>
-  );
-}
-
-function TicketIcon(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
-      <path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z" />
-      <path d="M13 5v2" />
-      <path d="M13 17v2" />
-      <path d="M13 11v2" />
-    </svg>
-  );
-}
-
-function AlertIcon(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
-      <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
-      <line x1="12" y1="9" x2="12" y2="13" />
-      <line x1="12" y1="17" x2="12.01" y2="17" />
-    </svg>
-  );
-}
-
-function BarChartIcon(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
-      <line x1="12" y1="20" x2="12" y2="10" />
-      <line x1="18" y1="20" x2="18" y2="4" />
-      <line x1="6" y1="20" x2="6" y2="16" />
-    </svg>
-  );
-}
-
-function SpinnerIcon(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
-      <path d="M21 12a9 9 0 1 1-6.219-8.56" />
-    </svg>
-  );
-}
-
-// ── Today traffic breakdown card ─────────────────────────────────
-type DrilldownState =
-  | { type: "node"; id: string; name: string }
-  | { type: "user"; username: string }
-  | null;
-
-function DrilldownDialog({
-  drilldown,
-  onClose,
-}: {
-  drilldown: DrilldownState;
-  onClose: () => void;
-}) {
-  const [loading, setLoading] = useState(false);
-  const [nodeUsers, setNodeUsers] = useState<TodayUserStat[] | null>(null);
-  const [userNodes, setUserNodes] = useState<TodayNodeStat[] | null>(null);
-
-  useEffect(() => {
-    if (!drilldown) return;
-    setLoading(true);
-    setNodeUsers(null);
-    setUserNodes(null);
-
-    if (drilldown.type === "node") {
-      api
-        .get<{ users: TodayUserStat[] }>(`/stats/nodes/${drilldown.id}/today-users`)
-        .then((r) => setNodeUsers(r.users))
-        .finally(() => setLoading(false));
-    } else {
-      api
-        .get<{ nodes: TodayNodeStat[] }>(`/stats/users/${encodeURIComponent(drilldown.username)}/today-nodes`)
-        .then((r) => setUserNodes(r.nodes))
-        .finally(() => setLoading(false));
-    }
-  }, [drilldown]);
-
-  const title =
-    drilldown?.type === "node"
-      ? `${drilldown.name} · 今日用户分布`
-      : drilldown?.type === "user"
-        ? `${drilldown.username} · 今日节点分布`
-        : "";
-
-  const items: { key: string; label: string; total: number; rawTotal: number }[] =
-    drilldown?.type === "node" && nodeUsers
-      ? nodeUsers.map((u) => ({ key: u.username, label: u.username, total: u.total_bytes, rawTotal: u.raw_total_bytes }))
-      : drilldown?.type === "user" && userNodes
-        ? userNodes.map((n) => ({ key: n.node_id, label: n.node_name, total: n.total_bytes, rawTotal: n.raw_total_bytes }))
-        : [];
-
-  const max = Math.max(...items.map((i) => i.total), 1);
-  const totalAll = items.reduce((s, i) => s + i.total, 0);
+function UsersCard({ users }: { users: Result<User[]> | undefined }) {
+  const list = users?.ok ? users.data : []
+  const status = (u: User) => u.effective_status ?? u.status
+  const expiring = list
+    .filter((u) => status(u) === "active" && u.expire_at)
+    .map((u) => ({ u, days: daysUntil(u.expire_at) ?? Infinity }))
+    .filter((x) => x.days >= 0 && x.days <= USER_EXPIRE_DAYS)
+    .sort((a, b) => a.days - b.days)
+  const nearQuota = list
+    .filter((u) => status(u) === "active" && u.traffic_limit_bytes > 0 && u.used_bytes / u.traffic_limit_bytes >= QUOTA_WARN)
+    .sort((a, b) => b.used_bytes / b.traffic_limit_bytes - a.used_bytes / a.traffic_limit_bytes)
+  const expired = list.filter((u) => status(u) === "expired").length
+  const limited = list.filter((u) => status(u) === "limited").length
+  const nothing = !expiring.length && !nearQuota.length && !expired && !limited
 
   return (
-    <Dialog open={!!drilldown} onOpenChange={(open) => { if (!open) onClose(); }}>
-      <DialogContent className="max-w-md">
-        <DialogHeader>
-          <DialogTitle className="text-sm font-medium">{title}</DialogTitle>
-          <DialogDescription className="text-xs">
-            计费流量（实际流量 × 节点倍率），非实际带宽；占比为该维度内份额
-          </DialogDescription>
-        </DialogHeader>
-        {loading ? (
-          <div className="flex items-center justify-center py-8">
-            <SpinnerIcon className="h-5 w-5 animate-spin text-[hsl(var(--muted-foreground))]" />
-          </div>
-        ) : items.length === 0 ? (
-          <p className="py-6 text-center text-sm text-[hsl(var(--muted-foreground))]">暂无数据</p>
-        ) : (
-          <ScrollArea className="max-h-[60vh] pr-3">
-            <div className="space-y-3 py-2">
-              {items.map((item) => {
-                const pct = totalAll > 0 ? (item.total / totalAll) * 100 : 0;
-                const barPct = (item.total / max) * 100;
-                return (
-                  <div key={item.key}>
-                    <div className="mb-1 flex items-center justify-between gap-2">
-                      <span className="truncate text-xs text-[hsl(var(--foreground))]" title={item.label}>
-                        {item.label}
+    <Section
+      icon={UsersIcon}
+      title="用户提醒"
+      description={`${USER_EXPIRE_DAYS} 天内到期、流量用了 ${QUOTA_WARN * 100}% 以上的用户`}
+      to="/panel/users"
+      linkText="全部用户"
+      result={users}
+    >
+      {nothing ? (
+        <AllClear>没有快到期或流量快用完的用户</AllClear>
+      ) : (
+        <div className="flex flex-col gap-4">
+          {expiring.length ? (
+            <div className="flex flex-col gap-1.5">
+              <Link to="/panel/users" search={{ status: "expiring" }} className="w-fit text-sm font-medium underline-offset-4 hover:underline">
+                快到期
+              </Link>
+              <ul className="flex flex-col gap-1.5">
+                {expiring.slice(0, LIST_MAX).map(({ u }) => {
+                  const exp = expiryLabel(u.expire_at)
+                  return (
+                    <li key={u.id} className="flex items-center justify-between gap-3 text-sm">
+                      <UserLink name={u.username} />
+                      <span className={cn("shrink-0", toneText[exp.tone])} title={`${formatDate(u.expire_at)} 到期`}>
+                        {exp.text}
                       </span>
-                      <span className="flex shrink-0 items-center gap-1.5 text-xs tabular-nums text-[hsl(var(--muted-foreground))]">
-                        <span>
-                          {item.rawTotal > 0 && item.rawTotal !== item.total ? (
-                            <>
-                              <span className="opacity-70">{formatBytes(item.rawTotal)} → </span>
-                              <span>{formatBytes(item.total)}</span>
-                            </>
-                          ) : (
-                            formatBytes(item.total)
-                          )}
+                    </li>
+                  )
+                })}
+                <More n={expiring.length - LIST_MAX} />
+              </ul>
+            </div>
+          ) : null}
+          {nearQuota.length ? (
+            <div className="flex flex-col gap-1.5">
+              <p className="text-sm font-medium">流量快用完</p>
+              <ul className="flex flex-col gap-2">
+                {nearQuota.slice(0, LIST_MAX).map((u) => {
+                  const ratio = u.used_bytes / u.traffic_limit_bytes
+                  return (
+                    <li key={u.id} className="flex flex-col gap-1 text-sm">
+                      <div className="flex items-center justify-between gap-3">
+                        <UserLink name={u.username} />
+                        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                          {formatBytes(u.used_bytes)} / {formatBytes(u.traffic_limit_bytes)}
                         </span>
-                        <span className="opacity-50">{pct.toFixed(1)}%</span>
-                      </span>
-                    </div>
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-[hsl(var(--muted))]">
-                      <div className="h-full rounded-full bg-[#3b82f6]" style={{ width: `${barPct}%` }} />
-                    </div>
-                  </div>
-                );
-              })}
+                      </div>
+                      <Progress
+                        value={Math.min(100, Math.round(ratio * 100))}
+                        aria-label={`${u.username} 已用 ${Math.round(ratio * 100)}% 流量`}
+                        className={ratio >= 1 ? "[&_[data-slot=progress-indicator]]:bg-destructive" : "[&_[data-slot=progress-indicator]]:bg-warning"}
+                      />
+                    </li>
+                  )
+                })}
+                <More n={nearQuota.length - LIST_MAX} />
+              </ul>
             </div>
-          </ScrollArea>
-        )}
-      </DialogContent>
-    </Dialog>
-  );
+          ) : null}
+          {expired || limited ? (
+            <p className="text-sm text-muted-foreground">
+              另有{" "}
+              {expired ? (
+                <Link to="/panel/users" search={{ status: "expired" }} className="underline underline-offset-4">
+                  {expired} 人已过期
+                </Link>
+              ) : null}
+              {expired && limited ? "，" : null}
+              {limited ? (
+                <Link to="/panel/users" search={{ status: "limited" }} className="underline underline-offset-4">
+                  {limited} 人流量超额被暂停
+                </Link>
+              ) : null}
+              ，可在用户页续期或重置流量。
+            </p>
+          ) : null}
+        </div>
+      )}
+    </Section>
+  )
 }
 
-function TodayTrafficCard({
-  title,
-  items,
-}: {
-  title: string;
-  items: { key: string; label: string; total: number; drilldown: DrilldownState }[];
-}) {
-  const [drilldown, setDrilldown] = useState<DrilldownState>(null);
-
-  if (items.length === 0) return null;
-
-  const max = Math.max(...items.map((i) => i.total), 1);
-  const totalAll = items.reduce((s, i) => s + i.total, 0);
-
+function UserLink({ name }: { name: string }) {
   return (
-    <>
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-sm font-medium text-[hsl(var(--muted-foreground))]">
-            {title}
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="space-y-3">
-            {items.map((item) => {
-              const pct = totalAll > 0 ? (item.total / totalAll) * 100 : 0;
-              const barPct = (item.total / max) * 100;
-              return (
-                <button
-                  key={item.key}
-                  className="w-full text-left group"
-                  onClick={() => setDrilldown(item.drilldown)}
-                >
-                  <div className="mb-1 flex items-center justify-between gap-2">
-                    <span
-                      className="truncate text-xs text-[hsl(var(--foreground))] group-hover:text-[#3b82f6] transition-colors"
-                      title={item.label}
-                    >
-                      {item.label}
-                    </span>
-                    <span className="flex shrink-0 items-center gap-1.5 text-xs tabular-nums text-[hsl(var(--muted-foreground))]">
-                      <span>{formatBytes(item.total)}</span>
-                      <span className="opacity-50">{pct.toFixed(1)}%</span>
-                    </span>
-                  </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-[hsl(var(--muted))]">
-                    <div
-                      className="h-full rounded-full bg-[#3b82f6] group-hover:bg-[#60a5fa] transition-colors"
-                      style={{ width: `${barPct}%` }}
-                    />
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </CardContent>
-      </Card>
-
-      <DrilldownDialog drilldown={drilldown} onClose={() => setDrilldown(null)} />
-    </>
-  );
+    <Link to="/panel/users" search={{ q: name }} className="min-w-0 truncate underline-offset-4 hover:underline">
+      {name}
+    </Link>
+  )
 }

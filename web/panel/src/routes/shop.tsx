@@ -1,541 +1,177 @@
-import { useState, useEffect, type FormEvent } from "react";
-import { getTheme, toggleTheme, type Theme } from "@/lib/theme";
-import { getToken } from "@/lib/auth";
-import {
-  Card,
-  CardHeader,
-  CardTitle,
-  CardDescription,
-  CardContent,
-  CardFooter,
-  Button,
-  Input,
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogDescription,
-  DialogFooter,
-  Badge,
-} from "@/components/ui";
+import * as React from "react"
+import { CalendarDaysIcon, GaugeIcon, PackageIcon, ShoppingBagIcon, UserRoundIcon } from "lucide-react"
 
-/* ── Types ────────────────────────────────────────────────────── */
+import { LoadError } from "@/components/load-error"
+import { PageHeader } from "@/components/page"
+import { portalApi } from "@/components/portal/api"
+import { Notice, PublicShell, TOUCH } from "@/components/portal/public-shell"
+import { RequestError, request } from "@/components/portal/request"
+import { useResource } from "@/components/portal/use-resource"
+import { CheckoutDialog, type RenewAccount } from "@/components/shop/checkout-dialog"
+import { type ShopPlan, durationText, formatPrice, isSubscription, stockLeft, trafficText } from "@/components/shop/plans"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
+import { Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
+import { Item, ItemActions, ItemContent, ItemDescription, ItemMedia, ItemTitle } from "@/components/ui/item"
+import { Skeleton } from "@/components/ui/skeleton"
+import { formatBytes, formatDate } from "@/lib/format"
 
-interface Plan {
-  id: string;
-  name: string;
-  description: string;
-  type: string;
-  price_cents: number;
-  currency: string;
-  traffic_limit: number;
-  duration_days: number;
-  stock_limit: number; // -1 = 无限制
-  stock_sold: number;
+/** 从个人主页点“续费”进来时带着 ?sub_token=<订阅令牌>。 */
+function tokenFromUrl() {
+  return new URLSearchParams(window.location.search).get("sub_token")?.trim() ?? ""
 }
 
-const MAX_CHECKOUT_QUANTITY = 99;
+export default function ShopPage() {
+  const [token] = React.useState(tokenFromUrl)
+  const shop = useResource(() => request<{ plans: ShopPlan[] | null; renewal_only: boolean }>("/shop/plans"), "plans")
+  // 先确认续费的是哪个账户，用户付钱前能看到
+  const account = useResource(() => (token ? portalApi(token).info() : Promise.resolve(null)), token)
+  const [selected, setSelected] = React.useState<ShopPlan | null>(null)
 
-/* ── Helpers ──────────────────────────────────────────────────── */
+  const plans = shop.data?.plans ?? []
+  const renewalOnly = !!shop.data?.renewal_only
+  const accountInvalid = account.error instanceof RequestError && account.error.status === 404
+  const renewTo: RenewAccount | null = token && account.data ? { token, username: account.data.username } : null
 
-function formatPrice(cents: number, currency: string): string {
-  const amount = (cents / 100).toFixed(2);
-  if (currency.toUpperCase() === "CNY") return `¥${amount}`;
-  if (currency.toUpperCase() === "USD") return `$${amount}`;
-  return `${amount} ${currency.toUpperCase()}`;
-}
-
-function formatTraffic(bytes: number): string {
-  if (bytes <= 0) return "无限";
-  const gb = bytes / (1024 * 1024 * 1024);
-  if (gb >= 1024) return `${(gb / 1024).toFixed(1)} TB`;
-  return `${Math.round(gb)} GB`;
-}
-
-function formatDuration(days: number): string {
-  if (days <= 0) return "永久";
-  return `${days} 天`;
-}
-
-/* ── Pulse Logo (reused from login) ───────────────────────────── */
-
-function PulseLogo({ className = "h-8 w-8" }: { className?: string }) {
   return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 32 32"
-      className={className}
+    <PublicShell
+      actions={
+        renewTo ? (
+          <Button variant="ghost" size="sm" className={TOUCH} nativeButton={false} render={<a href={`/user/${encodeURIComponent(token)}`} />}>
+            我的账户
+          </Button>
+        ) : (
+          <Button variant="ghost" size="sm" className={TOUCH} nativeButton={false} render={<a href="/user" />}>
+            登录
+          </Button>
+        )
+      }
     >
-      <rect width="32" height="32" rx="7" fill="#18181b" />
-      <polyline
-        points="4,16 9,16 12,9 16,23 20,12 23,16 28,16"
-        fill="none"
-        stroke="#fafafa"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
+      <PageHeader
+        title={renewTo ? "续费" : "选购套餐"}
+        description={renewTo ? "选一个套餐，付款后自动加到你的账户上。" : "选一个套餐，付款后马上开通。"}
       />
-    </svg>
-  );
-}
 
-/* ── Page ──────────────────────────────────────────────────────── */
+      {token && !account.data && !account.error ? <Skeleton className="h-16 w-full" /> : null}
+      {renewTo && account.data ? (
+        <Item variant="outline" className="bg-card">
+          <ItemMedia variant="icon">
+            <UserRoundIcon />
+          </ItemMedia>
+          <ItemContent>
+            <ItemTitle>续费到 {renewTo.username}</ItemTitle>
+            <ItemDescription>
+              {account.data.expire_at ? `到期 ${formatDate(account.data.expire_at)}` : "长期有效"}
+              {account.data.data_limit > 0
+                ? ` · 剩余 ${formatBytes(Math.max(0, account.data.data_limit - account.data.upload_bytes - account.data.download_bytes))}`
+                : ""}
+            </ItemDescription>
+          </ItemContent>
+          {!renewalOnly ? (
+            <ItemActions>
+              <Button variant="ghost" size="sm" className={TOUCH} nativeButton={false} render={<a href="/shop" />}>
+                改买新账户
+              </Button>
+            </ItemActions>
+          ) : null}
+        </Item>
+      ) : null}
+      {accountInvalid ? (
+        <Notice tone="warning" title="续费链接无效">
+          找不到对应的账户，链接可能已经更换过。请回到个人主页重新点“续费”，或在下单时粘贴新的订阅链接。
+        </Notice>
+      ) : null}
+      {renewalOnly && !renewTo ? (
+        <Notice tone="warning" title="目前只开放老用户续费">
+          暂停新用户购买。老用户请从个人主页点“续费”进来，或在下单时粘贴你的订阅链接。
+        </Notice>
+      ) : null}
 
-export default function ShopPage({ basePath = "/shop" }: { basePath?: string }) {
-  const isTest = basePath === "/shop-test";
-  const [plans, setPlans] = useState<Plan[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [theme, setTheme] = useState<Theme>(getTheme);
-
-  // Checkout dialog state
-  const [selectedPlan, setSelectedPlan] = useState<Plan | null>(null);
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [email] = useState(() => `user-${Math.random().toString(36).slice(2, 10)}@noreply.local`);
-  const [subToken, setSubToken] = useState(
-    () => new URLSearchParams(window.location.search).get("sub_token") ?? ""
-  );
-  const [checkoutLoading, setCheckoutLoading] = useState(false);
-  const [checkoutError, setCheckoutError] = useState("");
-  const [quantity, setQuantity] = useState(1);
-  const [renewalOnly, setRenewalOnly] = useState(false);
-  const urlSubToken = new URLSearchParams(window.location.search).get("sub_token") ?? "";
-
-  /* ── Fetch plans ─────────────────────────────────────────────── */
-
-  useEffect(() => {
-    if (isTest && !getToken()) {
-      window.location.href = `/panel/login?redirect=${encodeURIComponent(window.location.pathname)}`;
-      return;
-    }
-    let cancelled = false;
-    async function load() {
-      try {
-        const headers: Record<string, string> = {};
-        if (isTest) {
-          const token = getToken();
-          if (token) headers["Authorization"] = `Bearer ${token}`;
-        }
-        const res = await fetch(`${basePath}/plans`, { headers });
-        if (!res.ok || !res.headers.get("content-type")?.includes("application/json")) {
-          throw new Error("商店服务未启用");
-        }
-        const data = await res.json();
-        if (!cancelled) {
-          setPlans(data.plans ?? []);
-          setRenewalOnly(!!data.renewal_only);
-        }
-      } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : "加载失败");
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    }
-    load();
-    return () => { cancelled = true; };
-  }, []);
-
-  /* ── Checkout handler ────────────────────────────────────────── */
-
-  async function handleCheckout(e: FormEvent) {
-    e.preventDefault();
-    if (!selectedPlan) return;
-    if (renewalOnly && !subToken.trim()) {
-      setCheckoutError("请填写您的订阅链接");
-      return;
-    }
-
-    setCheckoutError("");
-    setCheckoutLoading(true);
-
-    try {
-      const body: Record<string, string | number> = {
-        plan_id: selectedPlan.id,
-        email,
-        quantity,
-      };
-      if (subToken.trim()) body.sub_token = subToken.trim();
-
-      const reqHeaders: Record<string, string> = { "Content-Type": "application/json" };
-      if (isTest) {
-        const token = getToken();
-        if (token) reqHeaders["Authorization"] = `Bearer ${token}`;
-      }
-      const res = await fetch(`${basePath}/checkout`, {
-        method: "POST",
-        headers: reqHeaders,
-        body: JSON.stringify(body),
-      });
-
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error ?? errData.detail ?? `HTTP ${res.status}`);
-      }
-
-      const data = await res.json();
-      if (data.url) {
-        window.location.href = data.url;
-      } else {
-        throw new Error("未返回支付链接");
-      }
-    } catch (err) {
-      setCheckoutError(err instanceof Error ? err.message : "结账失败");
-    } finally {
-      setCheckoutLoading(false);
-    }
-  }
-
-  function openCheckout(plan: Plan) {
-    setSelectedPlan(plan);
-    setQuantity(1);
-    setCheckoutError("");
-    setSubToken(new URLSearchParams(window.location.search).get("sub_token") ?? "");
-    setDialogOpen(true);
-  }
-
-  const maxQuantity = selectedPlan
-    ? Math.max(
-        1,
-        Math.min(
-          MAX_CHECKOUT_QUANTITY,
-          selectedPlan.stock_limit === -1
-            ? MAX_CHECKOUT_QUANTITY
-            : selectedPlan.stock_limit - selectedPlan.stock_sold,
-        ),
-      )
-    : 1;
-
-  /* ── Render ──────────────────────────────────────────────────── */
-
-  return (
-    <div className="h-screen overflow-y-auto bg-[hsl(var(--background))] text-[hsl(var(--foreground))]">
-      {/* Header */}
-      <header className="border-b border-[hsl(var(--border))] bg-[hsl(var(--card))]">
-        <div className="mx-auto flex h-16 max-w-5xl items-center gap-3 px-4 sm:px-6">
-          <PulseLogo />
-          <span className="text-xl font-bold tracking-tight">Pulse</span>
-          <span className="text-sm text-[hsl(var(--muted-foreground))]">—</span>
-          <span className="text-sm font-medium text-[hsl(var(--muted-foreground))]">
-            选购套餐
-          </span>
-          <div className="ml-auto flex items-center gap-2">
-            <button
-              onClick={() => setTheme(toggleTheme())}
-              className="rounded-md p-2 text-[hsl(var(--muted-foreground))] hover:bg-[hsl(var(--accent))] hover:text-[hsl(var(--accent-foreground))] transition-colors"
-              title={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
-            >
-              {theme === "dark" ? (
-                <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364-6.364l-.707.707M6.343 17.657l-.707.707M17.657 17.657l-.707-.707M6.343 6.343l-.707-.707M12 8a4 4 0 100 8 4 4 0 000-8z" />
-                </svg>
-              ) : (
-                <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
-                </svg>
-              )}
-            </button>
-          </div>
+      {shop.error && !shop.data ? (
+        <LoadError title="商店暂时打不开" message={shop.error.message} onRetry={shop.reload} />
+      ) : !shop.data ? (
+        <div className="grid gap-4 sm:grid-cols-2">
+          {Array.from({ length: 4 }, (_, i) => (
+            <Skeleton key={i} className="h-56 w-full rounded-xl" />
+          ))}
         </div>
-      </header>
-
-      {/* 沙盒 banner */}
-      {isTest && (
-        <div className="bg-amber-500/10 border-b border-amber-500/30 py-2 text-center text-sm font-medium text-amber-600">
-          测试模式 — 不会真实扣款
-        </div>
+      ) : plans.length === 0 ? (
+        <Empty className="border bg-card">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <ShoppingBagIcon />
+            </EmptyMedia>
+            <EmptyTitle>暂时没有可买的套餐</EmptyTitle>
+            <EmptyDescription>请稍后再来看看。</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      ) : (
+        <ul className="grid gap-4 sm:grid-cols-2" aria-label="套餐">
+          {plans.map((p) => (
+            <li key={p.id} className="flex">
+              <PlanCard plan={p} renewing={!!renewTo || renewalOnly} onChoose={() => setSelected(p)} />
+            </li>
+          ))}
+        </ul>
       )}
 
-      {/* Main */}
-      <main className="mx-auto max-w-5xl px-4 py-10 sm:px-6">
-        {/* Page heading */}
-        <div className="mb-8 text-center">
-          <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">
-            选购套餐
-          </h1>
-          <p className="mt-2 text-[hsl(var(--muted-foreground))]">
-            选择最适合您的方案，畅享稳定快速的网络服务
-          </p>
-        </div>
+      <p className="text-center text-xs text-muted-foreground">付款由 Stripe 处理，本站不保存你的卡号。</p>
 
-        {/* 仅续费提示 */}
-        {renewalOnly && (
-          <div className="mx-auto mb-8 max-w-2xl rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-center text-sm text-amber-700 dark:text-amber-400">
-            {urlSubToken
-              ? "当前仅开放已有用户续费，付款后将自动续期到您的账户。"
-              : "当前暂停新用户购买，仅支持已有用户续费。请从用户中心点击续费进入，或在购买时填写您的订阅链接。"}
-          </div>
-        )}
-
-        {/* Loading */}
-        {loading && (
-          <div className="flex justify-center py-20">
-            <div className="h-8 w-8 animate-spin rounded-full border-4 border-[hsl(var(--muted))] border-t-[hsl(var(--primary))]" />
-          </div>
-        )}
-
-        {/* Error */}
-        {error && (
-          <div className="mx-auto max-w-md rounded-lg border border-[hsl(var(--destructive))]/50 bg-[hsl(var(--destructive))]/10 px-4 py-3 text-center text-sm text-[hsl(var(--destructive))]">
-            {error}
-          </div>
-        )}
-
-        {/* Empty state */}
-        {!loading && !error && plans.length === 0 && (
-          <p className="py-20 text-center text-[hsl(var(--muted-foreground))]">
-            暂无可用套餐
-          </p>
-        )}
-
-        {/* Plan grid */}
-        {!loading && plans.length > 0 && (
-          <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-            {plans.map((plan) => (
-              <Card
-                key={plan.id}
-                className="flex flex-col transition-shadow hover:shadow-lg"
-              >
-                <CardHeader>
-                  <div className="flex items-center justify-between">
-                    <CardTitle className="text-xl">{plan.name}</CardTitle>
-                    {plan.type && (
-                      <Badge variant="secondary" className="text-xs">
-                        {plan.type}
-                      </Badge>
-                    )}
-                  </div>
-                  {plan.description && (
-                    <CardDescription className="mt-1.5">
-                      {plan.description}
-                    </CardDescription>
-                  )}
-                </CardHeader>
-
-                <CardContent className="flex-1 space-y-3">
-                  {/* Price */}
-                  <div>
-                    <span className="text-3xl font-bold tracking-tight">
-                      {formatPrice(plan.price_cents, plan.currency)}
-                    </span>
-                  </div>
-
-                  {/* Details */}
-                  <div className="space-y-1.5 text-sm text-[hsl(var(--muted-foreground))]">
-                    <div className="flex items-center gap-2">
-                      <DataIcon className="h-4 w-4 shrink-0" />
-                      <span>流量：{formatTraffic(plan.traffic_limit)}</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <ClockIcon className="h-4 w-4 shrink-0" />
-                      <span>时长：{formatDuration(plan.duration_days)}</span>
-                    </div>
-                    {/* 库存 */}
-                    {plan.stock_limit !== -1 && (() => {
-                      const remaining = plan.stock_limit - plan.stock_sold;
-                      return (
-                        <div className={[
-                          "flex items-center gap-2 font-medium",
-                          remaining <= 0 ? "text-[hsl(var(--destructive))]" :
-                          remaining <= 5 ? "text-amber-500" : "",
-                        ].join(" ")}>
-                          <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4" />
-                          </svg>
-                          <span>
-                            {remaining <= 0 ? "库存售罄" : `剩余 ${remaining} 份`}
-                          </span>
-                        </div>
-                      );
-                    })()}
-                  </div>
-                </CardContent>
-
-                <CardFooter>
-                  {(() => {
-                    const soldOut = plan.stock_limit !== -1 && plan.stock_sold >= plan.stock_limit;
-                    return (
-                      <Button
-                        className="w-full"
-                        onClick={() => openCheckout(plan)}
-                        disabled={soldOut}
-                      >
-                        {soldOut ? "已售罄" : renewalOnly ? "续费" : "购买"}
-                      </Button>
-                    );
-                  })()}
-                </CardFooter>
-              </Card>
-            ))}
-          </div>
-        )}
-      </main>
-
-      {/* Footer */}
-      <footer className="border-t border-[hsl(var(--border))] py-6 text-center text-xs text-[hsl(var(--muted-foreground))]">
-        Powered by Pulse
-      </footer>
-
-      {/* Checkout Dialog */}
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="sm:max-w-md">
-          <form onSubmit={handleCheckout}>
-            <DialogHeader>
-              <DialogTitle>{renewalOnly ? "确认续费" : "确认购买"}</DialogTitle>
-              <DialogDescription>
-                {selectedPlan
-                  ? `${selectedPlan.name} — 单价 ${formatPrice(selectedPlan.price_cents, selectedPlan.currency)}`
-                  : ""}
-              </DialogDescription>
-            </DialogHeader>
-
-            <div className="space-y-4 py-4">
-              {checkoutError && (
-                <div className="rounded-lg border border-[hsl(var(--destructive))]/50 bg-[hsl(var(--destructive))]/10 px-4 py-2.5 text-sm text-[hsl(var(--destructive))]">
-                  {checkoutError}
-                </div>
-              )}
-
-              {selectedPlan && (
-                <div className="space-y-4">
-                  {renewalOnly && !urlSubToken && (
-                    <div className="space-y-2">
-                      <label htmlFor="checkout-sub-token" className="text-sm font-medium">
-                        订阅链接
-                      </label>
-                      <Input
-                        id="checkout-sub-token"
-                        value={subToken}
-                        onChange={(event) => setSubToken(event.target.value)}
-                        placeholder="粘贴您的订阅链接或用户中心链接"
-                        disabled={checkoutLoading}
-                        className="font-mono text-sm"
-                        autoComplete="off"
-                      />
-                      <p className="text-xs text-[hsl(var(--muted-foreground))]">
-                        仅限已有用户续费，付款后将续期到该订阅对应的账户。
-                      </p>
-                    </div>
-                  )}
-                  <div className="space-y-2">
-                    <label htmlFor="checkout-quantity" className="text-sm font-medium">
-                      购买数量
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="icon"
-                        aria-label="减少数量"
-                        onClick={() => setQuantity((value) => Math.max(1, value - 1))}
-                        disabled={checkoutLoading || quantity <= 1}
-                      >
-                        −
-                      </Button>
-                      <Input
-                        id="checkout-quantity"
-                        type="number"
-                        min={1}
-                        max={maxQuantity}
-                        step={1}
-                        value={quantity}
-                        onChange={(event) => {
-                          const value = Number.parseInt(event.target.value, 10);
-                          setQuantity(Number.isNaN(value) ? 1 : Math.min(maxQuantity, Math.max(1, value)));
-                        }}
-                        disabled={checkoutLoading}
-                        className="text-center tabular-nums"
-                      />
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="icon"
-                        aria-label="增加数量"
-                        onClick={() => setQuantity((value) => Math.min(maxQuantity, value + 1))}
-                        disabled={checkoutLoading || quantity >= maxQuantity}
-                      >
-                        +
-                      </Button>
-                    </div>
-                    <p className="text-xs text-[hsl(var(--muted-foreground))]">
-                      最多可购买 {maxQuantity} 份，流量和有效期将按数量累计。
-                    </p>
-                  </div>
-
-                  <div className="flex items-center justify-between rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/40 px-4 py-3">
-                    <span className="text-sm text-[hsl(var(--muted-foreground))]">合计</span>
-                    <span className="text-lg font-semibold tabular-nums">
-                      {formatPrice(selectedPlan.price_cents * quantity, selectedPlan.currency)}
-                    </span>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => setDialogOpen(false)}
-                disabled={checkoutLoading}
-              >
-                取消
-              </Button>
-              <Button
-                type="submit"
-                disabled={checkoutLoading || !selectedPlan || (renewalOnly && !subToken.trim())}
-              >
-                {checkoutLoading ? (
-                  <span className="flex items-center gap-2">
-                    <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
-                    处理中…
-                  </span>
-                ) : (
-                  "前往支付"
-                )}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-    </div>
-  );
+      <CheckoutDialog
+        plan={selected}
+        onOpenChange={(o) => !o && setSelected(null)}
+        renewalOnly={renewalOnly}
+        account={renewTo}
+        onStockChanged={shop.reload}
+      />
+    </PublicShell>
+  )
 }
 
-/* ── Inline icons ─────────────────────────────────────────────── */
-
-function DataIcon(props: React.SVGProps<SVGSVGElement>) {
+function PlanCard({ plan, renewing, onChoose }: { plan: ShopPlan; renewing: boolean; onChoose: () => void }) {
+  const left = stockLeft(plan)
+  const soldOut = left === 0
+  const sub = isSubscription(plan)
   return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={2}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      {...props}
-    >
-      <path d="M21 16V8a2 2 0 0 0-1-1.73L13 2.27a2 2 0 0 0-2 0L4 6.27A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
-      <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
-      <line x1="12" y1="22.08" x2="12" y2="12" />
-    </svg>
-  );
-}
-
-function ClockIcon(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={2}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      {...props}
-    >
-      <circle cx="12" cy="12" r="10" />
-      <polyline points="12 6 12 12 16 14" />
-    </svg>
-  );
+    <Card className="w-full">
+      <CardHeader>
+        <CardTitle className="text-lg font-semibold">{plan.name}</CardTitle>
+        {plan.description ? <CardDescription className="text-pretty">{plan.description}</CardDescription> : null}
+        {sub ? (
+          <CardAction>
+            <Badge variant="secondary">自动续费</Badge>
+          </CardAction>
+        ) : null}
+      </CardHeader>
+      <CardContent className="flex flex-1 flex-col gap-4">
+        <p>
+          <span className="text-3xl font-semibold tracking-tight">{formatPrice(plan.price_cents, plan.currency)}</span>
+          {sub && plan.duration_days > 0 ? <span className="ml-1 text-sm text-muted-foreground">/ {plan.duration_days} 天</span> : null}
+        </p>
+        <ul className="flex flex-col gap-2 text-sm">
+          <li className="flex items-center gap-2">
+            <GaugeIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+            {trafficText(plan.traffic_limit)}
+          </li>
+          <li className="flex items-center gap-2">
+            <CalendarDaysIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+            {plan.duration_days > 0 ? `有效期 ${durationText(plan.duration_days)}` : "长期有效"}
+          </li>
+          {left != null ? (
+            <li className="flex items-center gap-2">
+              <PackageIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+              {soldOut ? <span className="text-destructive">已售罄</span> : left <= 5 ? <span className="text-warning">仅剩 {left} 份</span> : `剩余 ${left} 份`}
+            </li>
+          ) : null}
+          {sub ? <li className="text-xs text-muted-foreground">到期时自动扣款续期。</li> : null}
+        </ul>
+      </CardContent>
+      <CardFooter>
+        <Button className="h-10 w-full" disabled={soldOut} onClick={onChoose} aria-label={soldOut ? `${plan.name} 已售罄` : `${renewing ? "续费" : "购买"} ${plan.name}`}>
+          {soldOut ? "已售罄" : renewing ? "续费" : "购买"}
+        </Button>
+      </CardFooter>
+    </Card>
+  )
 }

@@ -1,83 +1,8 @@
-// Dashboard API response types — GET /v1/stats?days=N
-
-export interface NodeStat {
-  id: string;
-  name: string;
-  upload_bytes: number;
-  download_bytes: number;
-}
-
-export interface NodeCombinedStat {
-  id: string;
-  name: string;
-  total_upload_bytes: number;
-  total_download_bytes: number;
-  period_upload_bytes: number;
-  period_download_bytes: number;
-  period_total_bytes: number;
-}
-
-export interface NodePeriodStat {
-  id: string;
-  name: string;
-  date: string;
-  upload_bytes: number;
-  download_bytes: number;
-  total_bytes: number;
-}
-
-export interface DailyTrafficPoint {
-  Date: string;
-  Label: string;
-  UploadBytes: number;
-  DownloadBytes: number;
-  TotalBytes: number;
-  HeightPct: number;
-}
-
-export interface TodayUserStat {
-  username: string;
-  upload_bytes: number;
-  download_bytes: number;
-  raw_upload_bytes: number;
-  raw_download_bytes: number;
-  total_bytes: number;
-  raw_total_bytes: number;
-}
-
-export interface TodayNodeStat {
-  node_id: string;
-  node_name: string;
-  upload_bytes: number;
-  download_bytes: number;
-  raw_upload_bytes: number;
-  raw_download_bytes: number;
-  total_bytes: number;
-  raw_total_bytes: number;
-}
-
-export interface TopUserStat {
-  Username: string;
-  UsedBytes: number;
-  RawUsedBytes: number;
-  TrafficLimit: number;
-}
-
-export interface ExpirationDayPoint {
-  Date: string;
-  Label: string;
-  Count: number;
-}
-
-export interface UserGrowthPoint {
-  Date: string;
-  Label: string;
-  Count: number;
-}
+// Dashboard API response types — GET /v1/stats
+// 流量图表已迁到 Grafana，这里只剩计数类摘要
 
 export interface Summary {
   nodes_count: number;
-  node_stats: NodeStat[];
   users_count: number;
   online_users_count: number;
   active_users_count: number;
@@ -87,28 +12,14 @@ export interface Summary {
   expiring_users_count: number;
   total_connections: number;
   total_devices: number;
-  total_upload_bytes: number;
-  total_download_bytes: number;
-  total_used_bytes: number;
-  total_billed_upload_bytes: number;
-  total_billed_download_bytes: number;
-  total_billed_used_bytes: number;
-  daily_traffic: DailyTrafficPoint[];
-  node_period_stats: NodePeriodStat[];
-  node_combined_stats: NodeCombinedStat[];
-  today_node_stats: NodePeriodStat[];
-  today_user_stats: TodayUserStat[];
-  days: number;
-  days_options: number[];
-  expiration_days: ExpirationDayPoint[];
-  user_growth: UserGrowthPoint[];
-  top_users: TopUserStat[];
   open_tickets_count: number;
+  /** Grafana 流量看板地址，未配置时为空串 */
+  grafana_url: string;
 }
 
 // ── User types ───────────────────────────────────────────────────
 
-export type UserStatus = "active" | "disabled" | "limited" | "expired" | "on_hold";
+export type UserStatus = "active" | "disabled" | "limited" | "expired";
 export type ResetStrategy = "no_reset" | "day" | "week" | "month" | "year";
 
 export interface User {
@@ -126,7 +37,6 @@ export interface User {
   used_bytes: number;
   raw_upload_bytes: number;
   raw_download_bytes: number;
-  on_hold_expire_at?: string;
   last_traffic_reset_at?: string;
   online_at?: string;
   connections: number;
@@ -134,9 +44,10 @@ export interface User {
   created_at: string;
   sub_token?: string;
   email?: string;
-  uuid?: string;
   secret?: string;
   auto_traffic_reset?: boolean;
+  /** 管理员账号也在用户表里，列表要排除它 */
+  is_admin?: boolean;
 }
 
 export interface UsersResponse {
@@ -164,19 +75,23 @@ export interface UpdateUserRequest {
 export interface Node {
   id: string;
   name: string;
-  base_url: string;
-  upload_bytes: number;
-  download_bytes: number;
+  /** 订阅和中转用的公网地址（域名或 IP） */
+  address: string;
   acme_email: string;
   panel_domain: string;
   extra_proxies: string;
-  https_port: number;
   expire_at: string | null;
   panel_url: string;
+  /** 机器价格，单位为分；null 表示没填 */
+  price_cents: number | null;
+  /** ISO 4217 币种，如 USD、EUR、CNY */
+  price_currency: string;
+  /** 每次付款覆盖的月数：1 月付，12 年付 */
+  price_period_months: number;
   remark: string;
-  ip_override: string;
+  /** TLS 入口端口：AnyTLS 和面板域名都从这里进；0 表示默认 443 */
+  https_port: number;
   disabled: boolean;
-  is_landing: boolean;
   online?: boolean;
 }
 
@@ -184,39 +99,30 @@ export interface NodesResponse {
   nodes: Node[];
 }
 
-export interface CreateNodeRequest {
-  name: string;
-  base_url?: string;
-  expire_at?: string | null;
-  panel_url?: string;
-  remark?: string;
-  ip_override?: string;
-  disabled?: boolean;
-  is_landing?: boolean;
-}
-
 // ── Inbound types ────────────────────────────────────────────────
 
-export type InboundProtocol = "vless" | "trojan" | "shadowsocks" | "anytls" | "hy2";
+export type InboundProtocol = "anytls" | "shadowsocks";
 
 export interface Inbound {
   id: string;
   node_id: string;
   protocol: InboundProtocol;
   tag: string;
+  /** Shadowsocks 的端口；AnyTLS 走节点 TLS 入口，为 0 */
   port: number;
-  outbound_id: string;
-  method: string;
-  password: string;
-  security: string;
-  reality_private_key: string;
-  reality_public_key: string;
-  reality_handshake_addr: string;
-  reality_short_id: string;
+  /** 中转的落地节点 id；null = 直连 */
+  relay_to?: string | null;
+  // 以下字段为空时后端不输出
+  method?: string;      // Shadowsocks 加密方式
+  password?: string;    // Shadowsocks 2022 服务端密钥
   traffic_rate: number;
-  domain?: string;
-  // Extra 协议私有杂项配置（JSON 字符串）；hy2 约定：{"sni":"...","masquerade_url":"...","udp_idle_timeout_sec":60}
-  extra?: string;
+  /** 每个用户在这条线路上的限速（上下行各自），Mbps；null 不限。中转线路由落地执行 */
+  user_speed_mbps?: number | null;
+  /** 每个用户在这条线路上的高速额度，MiB（上下行合计）；用完后限为 user_burst_mbps，不用时按它回补。两个都 null 表示不启用 */
+  user_burst_mb?: number | null;
+  user_burst_mbps?: number | null;
+  /** 外部端口转发（如 zf）的出口网段；从这里来的连接带 PROXY 头说明用户真实 IP。只用于 Shadowsocks */
+  forwarders?: string[];
 }
 
 export interface InboundsResponse {
@@ -229,64 +135,25 @@ export interface CreateInboundRequest {
   protocol: InboundProtocol;
   tag?: string;
   port: number;
-  outbound_id?: string;
+  relay_to?: string | null;
   method?: string;
   password?: string;
-  security?: string;
-  reality_private_key?: string;
-  reality_public_key?: string;
-  reality_handshake_addr?: string;
-  reality_short_id?: string;
   traffic_rate?: number;
-  domain?: string;
-  extra?: string;
+  user_speed_mbps?: number | null;
+  user_burst_mb?: number | null;
+  user_burst_mbps?: number | null;
 }
 
-// ── Outbound types ───────────────────────────────────────────────
+// ── Relay target types ───────────────────────────────────────────
 
-export type OutboundProtocol = "ss" | "vless";
-
-export interface Outbound {
+/** GET /v1/inbounds/relay-targets：可作中转落地的节点（有 Shadowsocks 入站接收中转） */
+export interface RelayTarget {
   id: string;
   name: string;
-  protocol: OutboundProtocol;
-  server: string;
-  username: string;
-  password: string;
-  method: string;
-  uuid: string;
-  sni: string;
-  public_key: string;
-  short_id: string;
-  fingerprint: string;
 }
 
-export interface OutboundsResponse {
-  outbounds: Outbound[];
-}
-
-export interface SSOutboundOption {
-  id: string;
-  label: string;
-}
-
-export interface SSOutboundOptionsResponse {
-  options: SSOutboundOption[];
-}
-
-export interface CreateOutboundRequest {
-  name: string;
-  protocol?: OutboundProtocol;
-  server: string;
-  username?: string;
-  password?: string;
-  method?: string;
-  uuid?: string;
-  sni?: string;
-  public_key?: string;
-  short_id?: string;
-  fingerprint?: string;
-  flow?: string;
+export interface RelayTargetsResponse {
+  nodes: RelayTarget[];
 }
 
 // ── Host types ───────────────────────────────────────────────────
@@ -298,46 +165,16 @@ export interface Host {
   address: string;
   port: number;
   sni: string;
-  host: string;
-  path: string;
-  security: string;
-  alpn: string;
-  fingerprint: string;
   allow_insecure: boolean;
-  mux_enable: boolean;
-  reality_public_key: string;
-  reality_short_id: string;
-  reality_spider_x: string;
   country?: string;      // 国旗 emoji，如 🇭🇰
   region?: string;       // 地区，如 香港
   network?: string;      // 线路，如 IEPL
   entry?: string;        // 入口城市，如 深圳
   tags?: string;         // 业务标签，如 NF·GPT
-  relay_node_id?: string; // 前置节点 ID，设置后该节点 NodeGate 自动配置端口转发
-  https_port?: number; // 落地节点 NodeGate HTTPS 端口（0 = 跟随节点配置，最终 fallback 443）
 }
 
 export interface HostsResponse {
   hosts: Host[];
-}
-
-// ── Route Rule types ─────────────────────────────────────────────
-
-export type RouteRuleType = "domain_suffix" | "domain_keyword" | "domain" | "ip_cidr";
-
-export interface RouteRule {
-  id: string;
-  name: string;
-  rule_type: RouteRuleType;
-  patterns: string;
-  outbound_id: string;
-  priority: number;
-  node_ids?: string;
-  inbound_ids?: string;
-}
-
-export interface RouteRulesResponse {
-  rules: RouteRule[];
 }
 
 // ── Plan types ───────────────────────────────────────────────
@@ -402,10 +239,6 @@ export interface CFZone {
   status: string;        // active, pending
 }
 
-export interface CFZonesResponse {
-  zones: CFZone[];
-}
-
 export interface CFDNSRecord {
   id: string;
   type: string;          // A, AAAA, CNAME
@@ -415,35 +248,6 @@ export interface CFDNSRecord {
   proxied: boolean;      // CF 代理
   comment?: string;      // CF 控制台备注
 }
-
-export interface CFDNSRecordsResponse {
-  records: CFDNSRecord[];
-}
-
-export interface CreateCFDomainRequest {
-  cf_token: string;
-  zone_id: string;
-  zone_name: string;
-  remark: string;
-}
-
-export interface CreateCFDNSRecordRequest {
-  type: string;
-  name: string;
-  content: string;
-  ttl: number;
-  proxied: boolean;
-  comment?: string;
-}
-
-export interface UpdateCFDNSRecordRequest {
-  type: string;
-  name: string;
-  content: string;
-  ttl: number;
-  proxied: boolean;
-}
-
 
 // ── Node Domain types ────────────────────────────────────────────
 
@@ -459,16 +263,6 @@ export interface NodeDomain {
 }
 
 export interface NodeDomainsResponse {
-  node_domains: NodeDomain[];
-}
-
-export interface SyncNodeDomainsRequest {
-  cf_domain_id: string;
-  node_id?: string;      // 可选，留空则按 IP 自动匹配
-}
-
-export interface SyncNodeDomainsResponse {
-  synced: number;
   node_domains: NodeDomain[];
 }
 

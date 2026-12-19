@@ -1,3 +1,6 @@
+import { differenceInCalendarDays, format as fmt, formatDistanceToNowStrict, isValid, parseISO } from "date-fns"
+import { zhCN } from "date-fns/locale"
+
 /**
  * Format a byte count into a human-readable string.
  * e.g. 1536 → "1.5 KB", 1073741824 → "1 GB"
@@ -53,11 +56,12 @@ export function hostSubName(
     const parts = [host.country, host.region, host.network, host.entry, host.tags].filter(Boolean);
     name = parts.join(" ");
   }
+  // 与后端 subscription.rs 一致：总是去掉名称末尾已有的 "[Nx]"，倍率不是 1 时再按实际倍率加上
+  name = name.trim().replace(/\s*\[\d+\.?\d*x\]$/, "")
   if (trafficRate != null && trafficRate !== 0 && trafficRate !== 1) {
-    const r = parseFloat(trafficRate.toFixed(2));
-    name = name.replace(/\s*\[\d+\.?\d*x\]$/, "") + ` [${r}x]`;
+    name += ` [${parseFloat(trafficRate.toFixed(2))}x]`
   }
-  return name;
+  return name
 }
 
 /**
@@ -73,3 +77,60 @@ export function formatBytesCompact(bytes: number): string {
   const val = bytes / Math.pow(k, idx);
   return (val % 1 === 0 ? val.toString() : val.toFixed(1)) + " " + sizes[idx];
 }
+
+const CURRENCY_SYMBOL: Record<string, string> = { USD: "$", EUR: "€", CNY: "¥", HKD: "HK$", JPY: "¥", GBP: "£", TWD: "NT$" };
+const PERIOD_LABEL: Record<number, string> = { 1: "月", 3: "季", 6: "半年", 12: "年" };
+
+/** 机器价格：price_cents 为 null 时返回空串。例："$9.90/月"、"€8.95/月"、"$24.99/年"。 */
+export function formatNodePrice(n: { price_cents: number | null; price_currency: string; price_period_months: number }): string {
+  if (n.price_cents == null) return "";
+  const sym = CURRENCY_SYMBOL[n.price_currency] ?? `${n.price_currency} `;
+  const period = PERIOD_LABEL[n.price_period_months] ?? `${n.price_period_months}个月`;
+  return `${sym}${(n.price_cents / 100).toFixed(2)}/${period}`;
+}
+
+// ── 日期 ────────────────────────────────────────────────────────
+
+function asDate(v: string | Date | null | undefined): Date | null {
+  if (!v) return null
+  const d = typeof v === "string" ? parseISO(v) : v
+  return isValid(d) ? d : null
+}
+
+/** 2026-12-19；空值返回 "—"。 */
+export function formatDate(v: string | Date | null | undefined): string {
+  const d = asDate(v)
+  return d ? fmt(d, "yyyy-MM-dd") : "—"
+}
+
+/** 2026-12-19 14:05；今年内省略年份。 */
+export function formatDateTime(v: string | Date | null | undefined): string {
+  const d = asDate(v)
+  if (!d) return "—"
+  return fmt(d, d.getFullYear() === new Date().getFullYear() ? "MM-dd HH:mm" : "yyyy-MM-dd HH:mm")
+}
+
+/** "3 分钟前"、"2 天后"。 */
+export function formatRelative(v: string | Date | null | undefined): string {
+  const d = asDate(v)
+  if (!d) return "—"
+  return formatDistanceToNowStrict(d, { locale: zhCN, addSuffix: true })
+}
+
+/** 距今天还有几天（按日历日算，今天为 0，已过为负）；空值返回 null。 */
+export function daysUntil(v: string | Date | null | undefined): number | null {
+  const d = asDate(v)
+  return d ? differenceInCalendarDays(d, new Date()) : null
+}
+
+/** 到期日的说明："永久"、"已过期 3 天"、"今天到期"、"还剩 12 天"。 */
+export function expiryLabel(v: string | Date | null | undefined, never = "永久"): { text: string; tone: "muted" | "success" | "warning" | "destructive" } {
+  const n = daysUntil(v)
+  if (n == null) return { text: never, tone: "muted" }
+  if (n < 0) return { text: `已过期 ${-n} 天`, tone: "destructive" }
+  if (n === 0) return { text: "今天到期", tone: "warning" }
+  if (n <= 7) return { text: `还剩 ${n} 天`, tone: "warning" }
+  return { text: `还剩 ${n} 天`, tone: "success" }
+}
+
+export const GiB = 1024 ** 3

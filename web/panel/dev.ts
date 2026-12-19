@@ -1,11 +1,16 @@
 import { $ } from "bun";
-import { readFileSync, writeFileSync, rmSync, watch } from "fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync, rmSync, watch } from "fs";
 import { basename } from "path";
 
 const BACKEND = "http://localhost:8080";
 const PORT = 3000;
 
 // ── Build helpers ─────────────────────────────────────────────────
+
+const FONTS = {
+  "geist-latin.woff2": "./node_modules/@fontsource-variable/geist/files/geist-latin-wght-normal.woff2",
+  "geist-mono-latin.woff2": "./node_modules/@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2",
+};
 
 let firstBuild = true;
 
@@ -51,6 +56,9 @@ async function buildAll(): Promise<boolean> {
     .quiet()
     .nothrow();
 
+  mkdirSync("./dist/fonts", { recursive: true });
+  for (const [name, src] of Object.entries(FONTS)) copyFileSync(src, `./dist/fonts/${name}`);
+  copyFileSync("./public/theme.js", "./dist/theme.js");
   const html = readFileSync("./public/index.html", "utf-8");
   writeFileSync(
     "./dist/index.html",
@@ -104,19 +112,26 @@ Bun.serve({
   async fetch(req) {
     const url = new URL(req.url);
 
-    // Proxy API requests to Go backend
-    if (url.pathname.startsWith("/v1/") || url.pathname.startsWith("/sub/") || url.pathname.startsWith("/api/")) {
+    // 接口请求转给本机面板
+    // 商店的接口路径和商店页面同前缀，只按精确路径转发；/shop、/shop/success 仍是前端页面
+    const shopApi = ["/shop/plans", "/shop/checkout", "/webhook/stripe"].includes(url.pathname);
+    if (shopApi || url.pathname.startsWith("/v1/") || url.pathname.startsWith("/sub/")) {
       const target = new URL(url.pathname + url.search, BACKEND);
       try {
         const proxyHeaders = new Headers(req.headers);
         proxyHeaders.set("Host", backendHost);
-        return await fetch(target.toString(), {
+        const res = await fetch(target.toString(), {
           method: req.method,
           headers: proxyHeaders,
           body: req.body,
           redirect: "manual",
           signal: AbortSignal.timeout(30_000),
         });
+        // 面板会压缩响应；Bun 取回时已经解压，但头里还写着 gzip，原样转给浏览器会解压失败
+        const headers = new Headers(res.headers);
+        headers.delete("content-encoding");
+        headers.delete("content-length");
+        return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
       } catch (err) {
         if (err instanceof Error && err.name === "TimeoutError") {
           return Response.json({ error: "Request timed out" }, { status: 504 });

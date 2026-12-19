@@ -1,870 +1,465 @@
-import { useEffect, useState, useCallback } from "react";
+import * as React from "react"
+import { MoreHorizontalIcon, PencilIcon, PlusIcon, RefreshCwIcon, Trash2Icon, UserMinusIcon, UsersRoundIcon } from "lucide-react"
+import { toast } from "sonner"
+
+import { useConfirm } from "@/components/confirm"
+import { LoadError } from "@/components/load-error"
+import { LinePicker } from "@/components/line-picker"
+import { Page, PageHeader, TableFrame } from "@/components/page"
+import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import {
-  Button,
-  Input,
-  Label,
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogDescription,
-  DialogFooter,
-  DialogClose,
-  Select,
-  SelectTrigger,
-  SelectValue,
-  SelectContent,
-  SelectItem,
-  MultiSelect,
-  ConfirmDialog,
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetDescription,
-  Table,
-  TableHeader,
-  TableBody,
-  TableRow,
-  TableHead,
-  TableCell,
-  toast,
-} from "@/components/ui";
-import { api } from "@/lib/api";
-import { useAuthErrorHandler } from "@/hooks/useAuthErrorHandler";
-import { hostSubName } from "@/lib/format";
-import type {
-  UserGroup,
-  UserGroupsResponse,
-  UserGroupMember,
-  UserGroupMembersResponse,
-  Inbound,
-  InboundsResponse,
-  Node,
-  NodesResponse,
-  Host,
-  HostsResponse,
-  Plan,
-  PlansResponse,
-  User,
-  UsersResponse,
-} from "@/lib/types";
+  Combobox,
+  ComboboxChip,
+  ComboboxChips,
+  ComboboxChipsInput,
+  ComboboxContent,
+  ComboboxEmpty,
+  ComboboxItem,
+  ComboboxList,
+  ComboboxValue,
+  useComboboxAnchor,
+} from "@/components/ui/combobox"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
+import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
+import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet"
+import { Skeleton } from "@/components/ui/skeleton"
+import { Spinner } from "@/components/ui/spinner"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { useAuthErrorHandler } from "@/hooks/useAuthErrorHandler"
+import { api } from "@/lib/api"
+import { type Line, useLines } from "@/lib/lines"
+import type { User, UserGroup, UserGroupMember, UserGroupMembersResponse, UserGroupsResponse, UsersResponse } from "@/lib/types"
 
-// ── Icons ────────────────────────────────────────────────────────
-
-function IconPlus({ className }: { className?: string }) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className}>
-      <line x1="12" y1="5" x2="12" y2="19" />
-      <line x1="5" y1="12" x2="19" y2="12" />
-    </svg>
-  );
-}
-
-function IconTrash({ className }: { className?: string }) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className}>
-      <polyline points="3 6 5 6 21 6" />
-      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-    </svg>
-  );
-}
-
-function IconEdit({ className }: { className?: string }) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className}>
-      <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-      <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
-    </svg>
-  );
-}
-
-function IconSync({ className }: { className?: string }) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className}>
-      <polyline points="23 4 23 10 17 10" />
-      <polyline points="1 20 1 14 7 14" />
-      <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
-    </svg>
-  );
-}
-
-// ── 新建/编辑用户组 Dialog ────────────────────────────────────────
-
-interface GroupFormDialogProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  group: UserGroup | null; // null = 新建
-  allInbounds: Inbound[];
-  allNodes: Node[];
-  allHosts: Host[];
-  onSaved: () => void;
-  handleAuthError: (err: unknown) => boolean;
-}
-
-function GroupFormDialog({
-  open,
-  onOpenChange,
-  group,
-  allInbounds,
-  allNodes,
-  allHosts,
-  onSaved,
-  handleAuthError,
-}: GroupFormDialogProps) {
-  const [name, setName] = useState("");
-  const [remark, setRemark] = useState("");
-  const [selectedInboundIds, setSelectedInboundIds] = useState<string[]>([]);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    if (open) {
-      setName(group?.name ?? "");
-      setRemark(group?.remark ?? "");
-      setSelectedInboundIds(
-        group?.inbound_ids ? group.inbound_ids.split(",").filter(Boolean) : []
-      );
-      setError("");
-    }
-  }, [open, group]);
-
-  const inboundOptions = allInbounds.map((ib) => {
-    const nodeName = allNodes.find((n) => n.id === ib.node_id)?.name ?? ib.node_id;
-    const primaryHost = allHosts.find((h) => h.inbound_id === ib.id);
-    const subName = primaryHost ? hostSubName(primaryHost, ib.traffic_rate) : "";
-    const displayName = subName || ib.tag || `${ib.protocol}:${ib.port}`;
-    return {
-      value: ib.id,
-      triggerLabel: `${nodeName} · ${ib.protocol} · ${displayName}`,
-      label: (
-        <span>
-          <span className="text-[hsl(var(--muted-foreground))]">{nodeName} · {ib.protocol} · </span>
-          <span className="font-medium">{displayName}</span>
-        </span>
-      ),
-    };
-  });
-
-  async function handleSubmit() {
-    const trimmedName = name.trim();
-    if (!trimmedName) {
-      setError("用户组名称不能为空");
-      return;
-    }
-    setSubmitting(true);
-    setError("");
-    try {
-      if (group) {
-        await api.put(`/user-groups/${group.id}`, {
-          name: trimmedName,
-          remark: remark.trim(),
-          inbound_ids: selectedInboundIds.join(","),
-        });
-        toast.success("用户组已更新");
-      } else {
-        await api.post("/user-groups", {
-          name: trimmedName,
-          remark: remark.trim(),
-          inbound_ids: selectedInboundIds.join(","),
-        });
-        toast.success("用户组已创建");
-      }
-      onOpenChange(false);
-      onSaved();
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      setError(err instanceof Error ? err.message : "操作失败");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{group ? "编辑用户组" : "新建用户组"}</DialogTitle>
-          <DialogDescription>
-            {group ? `修改用户组「${group.name}」的信息。` : "创建一个新的用户组。"}
-          </DialogDescription>
-        </DialogHeader>
-        <div className="grid gap-4 py-4">
-          {error && (
-            <div className="rounded-lg border border-[hsl(var(--destructive))]/50 bg-[hsl(var(--destructive))]/10 px-4 py-2.5 text-sm text-[hsl(var(--destructive))]">
-              {error}
-            </div>
-          )}
-          <div className="grid gap-2">
-            <Label htmlFor="group-name">
-              名称 <span className="text-[hsl(var(--destructive))]">*</span>
-            </Label>
-            <Input
-              id="group-name"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="输入用户组名称"
-              onKeyDown={(e) => e.key === "Enter" && handleSubmit()}
-              autoFocus
-            />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="group-remark">备注</Label>
-            <Input
-              id="group-remark"
-              value={remark}
-              onChange={(e) => setRemark(e.target.value)}
-              placeholder="可选备注"
-            />
-          </div>
-          <div className="grid gap-2">
-            <div className="flex items-center justify-between">
-              <Label>关联 Inbound</Label>
-              {allInbounds.length > 0 && (
-                <div className="flex gap-2 text-xs">
-                  <button
-                    type="button"
-                    className="text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
-                    onClick={() => setSelectedInboundIds(allInbounds.map((ib) => ib.id))}
-                  >
-                    全选
-                  </button>
-                  <span className="text-[hsl(var(--border))]">·</span>
-                  <button
-                    type="button"
-                    className="text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
-                    onClick={() => setSelectedInboundIds([])}
-                  >
-                    全不选
-                  </button>
-                </div>
-              )}
-            </div>
-            {allInbounds.length === 0 ? (
-              <p className="text-sm text-[hsl(var(--muted-foreground))]">暂无可用 Inbound</p>
-            ) : (
-              <MultiSelect
-                value={selectedInboundIds}
-                onChange={setSelectedInboundIds}
-                options={inboundOptions}
-                placeholder="选择 Inbound..."
-                countLabel="已选 {n} 个 Inbound"
-              />
-            )}
-          </div>
-        </div>
-        <DialogFooter>
-          <DialogClose asChild>
-            <Button type="button" variant="outline" disabled={submitting}>
-              取消
-            </Button>
-          </DialogClose>
-          <Button type="button" disabled={submitting} onClick={handleSubmit}>
-            {submitting ? "保存中…" : "确认"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-// ── 应用套餐 Dialog ───────────────────────────────────────────────
-
-interface ApplyPlanDialogProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  groupId: string;
-  plans: Plan[];
-  handleAuthError: (err: unknown) => boolean;
-}
-
-function ApplyPlanDialog({ open, onOpenChange, groupId, plans, handleAuthError }: ApplyPlanDialogProps) {
-  const [selectedPlanId, setSelectedPlanId] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    if (open) {
-      setSelectedPlanId("");
-      setError("");
-    }
-  }, [open]);
-
-  async function handleSubmit() {
-    if (!selectedPlanId) {
-      setError("请选择套餐");
-      return;
-    }
-    setSubmitting(true);
-    setError("");
-    try {
-      await api.post(`/user-groups/${groupId}/apply-plan`, { plan_id: selectedPlanId });
-      toast.success("套餐已应用到用户组");
-      onOpenChange(false);
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      setError(err instanceof Error ? err.message : "操作失败");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-sm">
-        <DialogHeader>
-          <DialogTitle>应用套餐</DialogTitle>
-          <DialogDescription>为用户组内所有成员应用所选套餐。</DialogDescription>
-        </DialogHeader>
-        <div className="grid gap-4 py-4">
-          {error && (
-            <div className="rounded-lg border border-[hsl(var(--destructive))]/50 bg-[hsl(var(--destructive))]/10 px-4 py-2.5 text-sm text-[hsl(var(--destructive))]">
-              {error}
-            </div>
-          )}
-          <div className="grid gap-2">
-            <Label>套餐</Label>
-            <Select value={selectedPlanId} onValueChange={setSelectedPlanId}>
-              <SelectTrigger className="w-full">
-                <SelectValue placeholder="选择套餐..." />
-              </SelectTrigger>
-              <SelectContent>
-                {plans.map((p) => (
-                  <SelectItem key={p.id} value={p.id}>
-                    {p.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
-        <DialogFooter>
-          <DialogClose asChild>
-            <Button type="button" variant="outline" disabled={submitting}>
-              取消
-            </Button>
-          </DialogClose>
-          <Button type="button" disabled={submitting} onClick={handleSubmit}>
-            {submitting ? "应用中…" : "确认应用"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-// ── 添加成员 Dialog ───────────────────────────────────────────────
-
-interface AddMemberDialogProps {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  groupId: string;
-  existingMemberIds: string[];
-  onAdded: () => void;
-  handleAuthError: (err: unknown) => boolean;
-}
-
-function AddMemberDialog({ open, onOpenChange, groupId, existingMemberIds, onAdded, handleAuthError }: AddMemberDialogProps) {
-  const [users, setUsers] = useState<User[]>([]);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-
-  useEffect(() => {
-    if (!open) return;
-    setSelectedIds([]);
-    setLoading(true);
-    api.get<UsersResponse>("/users")
-      .then((r) => setUsers(r.users ?? []))
-      .catch((err) => { if (!handleAuthError(err)) toast.error("加载用户列表失败"); })
-      .finally(() => setLoading(false));
-  }, [open, handleAuthError]);
-
-  const options = users
-    .filter((u) => !existingMemberIds.includes(u.id))
-    .map((u) => ({ value: u.id, label: u.username, triggerLabel: u.username }));
-
-  async function handleSubmit() {
-    if (!selectedIds.length) return;
-    setSubmitting(true);
-    try {
-      await Promise.all(
-        selectedIds.map((uid) => api.post(`/user-groups/${groupId}/members`, { user_id: uid }))
-      );
-      toast.success(`已添加 ${selectedIds.length} 名成员`);
-      onOpenChange(false);
-      onAdded();
-    } catch (err) {
-      if (!handleAuthError(err)) toast.error(err instanceof Error ? err.message : "添加失败");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-sm">
-        <DialogHeader>
-          <DialogTitle>添加成员</DialogTitle>
-          <DialogDescription>选择要加入该用户组的用户。</DialogDescription>
-        </DialogHeader>
-        <div className="py-2">
-          {loading ? (
-            <div className="py-4 text-center text-xs text-[hsl(var(--muted-foreground))]">加载中…</div>
-          ) : (
-            <MultiSelect
-              value={selectedIds}
-              onChange={setSelectedIds}
-              options={options}
-              placeholder={options.length === 0 ? "所有用户已在组内" : "搜索并选择用户…"}
-              countLabel="已选 {n} 名用户"
-            />
-          )}
-        </div>
-        <DialogFooter>
-          <DialogClose asChild>
-            <Button type="button" variant="outline" disabled={submitting}>取消</Button>
-          </DialogClose>
-          <Button type="button" disabled={!selectedIds.length || submitting || loading} onClick={handleSubmit}>
-            {submitting ? "添加中…" : `添加${selectedIds.length > 0 ? `（${selectedIds.length}）` : ""}`}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-// ── 成员管理 Sheet 抽屉 ───────────────────────────────────────────
-
-interface MemberSheetProps {
-  group: UserGroup | null;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  allPlans: Plan[];
-  handleAuthError: (err: unknown) => boolean;
-}
-
-function MemberSheet({ group, open, onOpenChange, allPlans, handleAuthError }: MemberSheetProps) {
-  const [members, setMembers] = useState<UserGroupMember[]>([]);
-  const [membersLoading, setMembersLoading] = useState(false);
-  const [addMemberOpen, setAddMemberOpen] = useState(false);
-  const [applyPlanOpen, setApplyPlanOpen] = useState(false);
-
-  // 删除成员 confirm
-  const [deleteMemberConfirm, setDeleteMemberConfirm] = useState(false);
-  const [deletingMember, setDeletingMember] = useState<UserGroupMember | null>(null);
-
-  const fetchMembers = useCallback(() => {
-    if (!group) return;
-    setMembersLoading(true);
-    api
-      .get<UserGroupMembersResponse>(`/user-groups/${group.id}/members`)
-      .then((res) => setMembers(res.members ?? []))
-      .catch((err) => {
-        if (handleAuthError(err)) return;
-        toast.error(err instanceof Error ? err.message : "加载成员失败");
-      })
-      .finally(() => setMembersLoading(false));
-  }, [group, handleAuthError]);
-
-  // 打开 Sheet 时拉成员列表
-  useEffect(() => {
-    if (open && group) {
-      fetchMembers();
-    } else {
-      setMembers([]);
-    }
-  }, [open, group, fetchMembers]);
-
-  async function handleRemoveMember() {
-    if (!deletingMember || !group) return;
-    try {
-      await api.del(`/user-groups/${group.id}/members/${deletingMember.user_id}`);
-      toast.success("成员已移除");
-      setDeleteMemberConfirm(false);
-      setDeletingMember(null);
-      fetchMembers();
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      toast.error(err instanceof Error ? err.message : "移除失败");
-    }
-  }
-
-  if (!group) return null;
-
-  return (
-    <>
-      <Sheet open={open} onOpenChange={onOpenChange}>
-        <SheetContent className="flex flex-col">
-          <SheetHeader>
-            <div className="flex items-center justify-between pr-8">
-              <SheetTitle>{group.name}</SheetTitle>
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-7 text-xs"
-                  onClick={() => setApplyPlanOpen(true)}
-                >
-                  应用套餐
-                </Button>
-                <Button
-                  size="sm"
-                  className="h-7 text-xs"
-                  onClick={() => setAddMemberOpen(true)}
-                >
-                  <IconPlus className="mr-1 h-3 w-3" />
-                  添加成员
-                </Button>
-              </div>
-            </div>
-            <SheetDescription>
-              {group.remark ? group.remark : "管理该用户组的成员"}
-            </SheetDescription>
-          </SheetHeader>
-
-          {/* 成员列表 */}
-          <div className="flex-1 overflow-y-auto px-6 py-4">
-            {membersLoading ? (
-              <div className="space-y-2">
-                {Array.from({ length: 4 }).map((_, i) => (
-                  <div key={i} className="flex items-center justify-between rounded-md px-3 py-2.5 border border-[hsl(var(--border))]">
-                    <div className="h-4 w-32 animate-pulse rounded bg-[hsl(var(--muted))]" />
-                    <div className="h-7 w-7 animate-pulse rounded bg-[hsl(var(--muted))]" />
-                  </div>
-                ))}
-              </div>
-            ) : members.length === 0 ? (
-              <div className="flex h-32 items-center justify-center text-sm text-[hsl(var(--muted-foreground))]">
-                暂无成员，点击「添加成员」加入
-              </div>
-            ) : (
-              <div className="space-y-1">
-                {members.map((m) => (
-                  <div
-                    key={m.user_id}
-                    className="flex items-center justify-between rounded-md px-3 py-2 hover:bg-[hsl(var(--accent))]/50"
-                  >
-                    <span className="text-sm font-medium">{m.username}</span>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="h-7 w-7 p-0 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--destructive))]"
-                      onClick={() => { setDeletingMember(m); setDeleteMemberConfirm(true); }}
-                    >
-                      <IconTrash className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </SheetContent>
-      </Sheet>
-
-      {/* 添加成员 Dialog */}
-      <AddMemberDialog
-        open={addMemberOpen}
-        onOpenChange={setAddMemberOpen}
-        groupId={group.id}
-        existingMemberIds={members.map((m) => m.user_id)}
-        onAdded={fetchMembers}
-        handleAuthError={handleAuthError}
-      />
-
-      {/* 应用套餐 Dialog */}
-      <ApplyPlanDialog
-        open={applyPlanOpen}
-        onOpenChange={setApplyPlanOpen}
-        groupId={group.id}
-        plans={allPlans}
-        handleAuthError={handleAuthError}
-      />
-
-      {/* 移除成员 Confirm */}
-      <ConfirmDialog
-        open={deleteMemberConfirm}
-        onOpenChange={setDeleteMemberConfirm}
-        title="移除成员"
-        description={`确定要将用户「${deletingMember?.username}」从该用户组中移除吗？`}
-        confirmLabel="移除"
-        onConfirm={handleRemoveMember}
-      />
-    </>
-  );
-}
-
-// ── 主页面 ────────────────────────────────────────────────────────
+const splitIds = (s: string) => s.split(",").filter(Boolean)
 
 export default function UserGroupsPage() {
-  const [groups, setGroups] = useState<UserGroup[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const onAuthError = useAuthErrorHandler()
+  const confirm = useConfirm()
+  const { lines } = useLines()
+  const [groups, setGroups] = React.useState<UserGroup[] | null>(null)
+  const [loadError, setLoadError] = React.useState<string | null>(null)
+  const [editing, setEditing] = React.useState<{ group: UserGroup | null; tab: "settings" | "members" } | null>(null)
 
-  // 外部数据
-  const [allInbounds, setAllInbounds] = useState<Inbound[]>([]);
-  const [allNodes, setAllNodes] = useState<Node[]>([]);
-  const [allHosts, setAllHosts] = useState<Host[]>([]);
-  const [allPlans, setAllPlans] = useState<Plan[]>([]);
-
-  // 新建/编辑 Dialog
-  const [formOpen, setFormOpen] = useState(false);
-  const [editingGroup, setEditingGroup] = useState<UserGroup | null>(null);
-
-  // 删除 confirm
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  const [deletingGroup, setDeletingGroup] = useState<UserGroup | null>(null);
-  const [deleting, setDeleting] = useState(false);
-
-  // 成员管理 Sheet
-  const [sheetOpen, setSheetOpen] = useState(false);
-  const [sheetGroup, setSheetGroup] = useState<UserGroup | null>(null);
-
-  // 行级同步状态
-  const [syncingIds, setSyncingIds] = useState<Set<string>>(new Set());
-
-  const handleAuthError = useAuthErrorHandler();
-
-  const fetchGroups = useCallback(() => {
-    setLoading(true);
-    setError(null);
-    api
-      .get<UserGroupsResponse>("/user-groups")
-      .then((res) => setGroups(res.user_groups ?? []))
-      .catch((err) => {
-        if (handleAuthError(err)) return;
-        setError(err instanceof Error ? err.message : "加载失败");
-      })
-      .finally(() => setLoading(false));
-  }, [handleAuthError]);
-
-  // 加载所有外部数据
-  useEffect(() => {
-    fetchGroups();
-
-    api
-      .get<InboundsResponse>("/inbounds")
-      .then((res) => setAllInbounds(res.inbounds ?? []))
-      .catch((err) => { handleAuthError(err); });
-
-    api
-      .get<NodesResponse>("/nodes")
-      .then((res) => setAllNodes(res.nodes ?? []))
-      .catch((err) => { handleAuthError(err); });
-
-    api
-      .get<{ hosts: Host[] }>("/hosts")
-      .then((res) => setAllHosts(res.hosts ?? []))
-      .catch((err) => { handleAuthError(err); });
-
-    api
-      .get<PlansResponse>("/plans")
-      .then((res) => setAllPlans(res.plans ?? []))
-      .catch((err) => { handleAuthError(err); });
-  }, [handleAuthError]);
-
-  function openCreateDialog() {
-    setEditingGroup(null);
-    setFormOpen(true);
-  }
-
-  function openEditDialog(group: UserGroup) {
-    setEditingGroup(group);
-    setFormOpen(true);
-  }
-
-  function openDeleteDialog(group: UserGroup) {
-    setDeletingGroup(group);
-    setDeleteOpen(true);
-  }
-
-  function openMemberSheet(group: UserGroup) {
-    setSheetGroup(group);
-    setSheetOpen(true);
-  }
-
-  async function handleDelete() {
-    if (!deletingGroup) return;
-    setDeleting(true);
+  const load = React.useCallback(async () => {
     try {
-      await api.del(`/user-groups/${deletingGroup.id}`);
-      toast.success(`用户组「${deletingGroup.name}」已删除`);
-      setDeleteOpen(false);
-      setDeletingGroup(null);
-      fetchGroups();
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      toast.error(err instanceof Error ? err.message : "删除失败");
-    } finally {
-      setDeleting(false);
+      const r = await api.get<UserGroupsResponse>("/user-groups")
+      setGroups(r.user_groups)
+      setLoadError(null)
+    } catch (e) {
+      if (!onAuthError(e)) setLoadError(e instanceof Error ? e.message : "加载失败")
+    }
+  }, [onAuthError])
+
+  React.useEffect(() => {
+    load()
+  }, [load])
+
+  async function resync(g: UserGroup) {
+    try {
+      const r = await api.post<{ synced_members: number; affected_nodes: string[] }>(`/user-groups/${g.id}/sync`, {})
+      toast.success(`已按「${g.name}」重新授权 ${r.synced_members} 个成员`)
+    } catch (e) {
+      if (!onAuthError(e)) toast.error(e instanceof Error ? e.message : "同步失败")
     }
   }
 
-  async function handleSync(group: UserGroup, e: React.MouseEvent) {
-    e.stopPropagation();
-    setSyncingIds((prev) => new Set(prev).add(group.id));
+  function remove(g: UserGroup) {
+    const n = splitIds(g.inbound_ids).length
+    confirm({
+      title: `删除用户组「${g.name}」？`,
+      description: `${g.member_count ?? 0} 个成员会失去来自这个组的 ${n} 条线路。用户本身不会被删除。`,
+      confirmText: "删除用户组",
+      destructive: true,
+      onConfirm: async () => {
+        await api.del(`/user-groups/${g.id}`)
+        toast.success(`已删除「${g.name}」`)
+        await load()
+      },
+    })
+  }
+
+  return (
+    <Page>
+      <PageHeader
+        title="用户组"
+        description="组里的线路会授权给每个成员；改了组的线路，成员会立即同步。"
+        actions={
+          <Button onClick={() => setEditing({ group: null, tab: "settings" })}>
+            <PlusIcon data-icon="inline-start" />
+            新建用户组
+          </Button>
+        }
+      />
+
+      {loadError && groups === null ? (
+        <LoadError message={loadError} onRetry={load} />
+      ) : groups === null ? (
+        <TableFrame>
+          <div className="flex flex-col gap-3 p-4">
+            {Array.from({ length: 3 }, (_, i) => (
+              <Skeleton key={i} className="h-8 w-full" />
+            ))}
+          </div>
+        </TableFrame>
+      ) : groups.length === 0 ? (
+        <Empty className="border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <UsersRoundIcon />
+            </EmptyMedia>
+            <EmptyTitle>还没有用户组</EmptyTitle>
+            <EmptyDescription>把一组线路打包，加入组的用户自动获得这些线路。</EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>
+            <Button onClick={() => setEditing({ group: null, tab: "settings" })}>
+              <PlusIcon data-icon="inline-start" />
+              新建用户组
+            </Button>
+          </EmptyContent>
+        </Empty>
+      ) : (
+        <TableFrame>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>名称</TableHead>
+                <TableHead className="text-right">线路</TableHead>
+                <TableHead className="text-right">成员</TableHead>
+                <TableHead className="w-12">
+                  <span className="sr-only">操作</span>
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {groups.map((g) => (
+                <TableRow key={g.id}>
+                  <TableCell>
+                    <button
+                      type="button"
+                      className="text-left font-medium underline-offset-4 hover:underline focus-visible:underline focus-visible:outline-none"
+                      onClick={() => setEditing({ group: g, tab: "settings" })}
+                    >
+                      {g.name}
+                    </button>
+                    {g.remark ? <div className="text-sm text-muted-foreground">{g.remark}</div> : null}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">{splitIds(g.inbound_ids).length} 条</TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    <button
+                      type="button"
+                      className="underline-offset-4 hover:underline"
+                      onClick={() => setEditing({ group: g, tab: "members" })}
+                    >
+                      {g.member_count ?? 0} 人
+                    </button>
+                  </TableCell>
+                  <TableCell>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={`${g.name} 的更多操作`} />}>
+                        <MoreHorizontalIcon />
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" className="w-44">
+                        <DropdownMenuItem onClick={() => setEditing({ group: g, tab: "settings" })}>
+                          <PencilIcon />
+                          编辑
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => setEditing({ group: g, tab: "members" })}>
+                          <UsersRoundIcon />
+                          管理成员
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => resync(g)}>
+                          <RefreshCwIcon />
+                          重新同步授权
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem variant="destructive" onClick={() => remove(g)}>
+                          <Trash2Icon />
+                          删除
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableFrame>
+      )}
+
+      <GroupSheet
+        state={editing}
+        lines={lines}
+        onOpenChange={(open) => !open && setEditing(null)}
+        onTab={(tab) => setEditing((e) => (e ? { ...e, tab } : e))}
+        onSaved={async (g) => {
+          await load()
+          // 新建后直接切到成员页，方便接着加人
+          setEditing((e) => (e && !e.group ? { group: g, tab: "members" } : e))
+        }}
+      />
+    </Page>
+  )
+}
+
+function GroupSheet({
+  state,
+  lines,
+  onOpenChange,
+  onTab,
+  onSaved,
+}: {
+  state: { group: UserGroup | null; tab: "settings" | "members" } | null
+  lines: Line[]
+  onOpenChange: (open: boolean) => void
+  onTab: (tab: "settings" | "members") => void
+  onSaved: (g: UserGroup) => Promise<void>
+}) {
+  const group = state?.group ?? null
+  return (
+    <Sheet open={!!state} onOpenChange={onOpenChange}>
+      <SheetContent className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
+        <SheetHeader className="border-b">
+          <SheetTitle>{group ? group.name : "新建用户组"}</SheetTitle>
+          <SheetDescription>{group ? "改线路后会立即同步给所有成员。" : "先填名称和线路，保存后再加成员。"}</SheetDescription>
+        </SheetHeader>
+        {state ? (
+          <Tabs value={state.tab} onValueChange={(v) => onTab(v as "settings" | "members")} className="min-h-0 flex-1 gap-0">
+            <TabsList variant="line" className="w-full justify-start border-b px-4">
+              <TabsTrigger value="settings" className="flex-none">
+                设置
+              </TabsTrigger>
+              <TabsTrigger value="members" className="flex-none" disabled={!group}>
+                成员{group ? ` ${group.member_count ?? 0}` : ""}
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent value="settings" className="flex min-h-0 flex-1 flex-col">
+              <GroupForm key={group?.id ?? "new"} group={group} lines={lines} onSaved={onSaved} />
+            </TabsContent>
+            <TabsContent value="members" className="min-h-0 flex-1 overflow-y-auto">
+              {group ? <Members group={group} onChanged={() => onSaved(group)} /> : null}
+            </TabsContent>
+          </Tabs>
+        ) : null}
+      </SheetContent>
+    </Sheet>
+  )
+}
+
+function GroupForm({ group, lines, onSaved }: { group: UserGroup | null; lines: Line[]; onSaved: (g: UserGroup) => Promise<void> }) {
+  const onAuthError = useAuthErrorHandler()
+  const [name, setName] = React.useState(group?.name ?? "")
+  const [remark, setRemark] = React.useState(group?.remark ?? "")
+  const [ids, setIds] = React.useState<string[]>(group ? splitIds(group.inbound_ids) : [])
+  const [nameError, setNameError] = React.useState<string | null>(null)
+  const [saving, setSaving] = React.useState(false)
+  const nameRef = React.useRef<HTMLInputElement>(null)
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault()
+    if (!name.trim()) {
+      setNameError("请填写名称")
+      nameRef.current?.focus()
+      return
+    }
+    setSaving(true)
     try {
-      const res = await api.post<{ affected_nodes: string[] }>(`/user-groups/${group.id}/sync`, {});
-      const count = (res.affected_nodes ?? []).length;
-      toast.success(`同步完成，影响 ${count} 个节点`);
+      const body = { name: name.trim(), remark: remark.trim(), inbound_ids: ids.join(",") }
+      const saved = group ? await api.put<UserGroup>(`/user-groups/${group.id}`, body) : await api.post<UserGroup>("/user-groups", body)
+      toast.success(group ? "已保存，成员的线路已同步" : `已创建「${saved.name}」`)
+      await onSaved(saved)
     } catch (err) {
-      if (handleAuthError(err)) return;
-      toast.error(err instanceof Error ? err.message : "同步失败");
+      if (!onAuthError(err)) toast.error(err instanceof Error ? err.message : "保存失败")
     } finally {
-      setSyncingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(group.id);
-        return next;
-      });
+      setSaving(false)
     }
   }
 
   return (
-    <div className="flex h-full flex-col p-4 sm:p-6 lg:p-8">
-      {/* 页面标题 */}
-      <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <h1 className="text-2xl font-bold text-[hsl(var(--foreground))]">User Groups</h1>
-        <Button onClick={openCreateDialog}>
-          <IconPlus className="mr-1.5 h-4 w-4" />
-          + New Group
-        </Button>
+    <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col" aria-label="用户组设置" noValidate>
+      <div className="flex-1 overflow-y-auto p-4">
+        <FieldGroup>
+          <Field data-invalid={!!nameError || undefined}>
+            <FieldLabel htmlFor="group-name">
+              名称 <span className="text-destructive" aria-hidden>*</span>
+            </FieldLabel>
+            <Input
+              ref={nameRef}
+              id="group-name"
+              name="name"
+              required
+              autoComplete="off"
+              value={name}
+              aria-invalid={!!nameError || undefined}
+              aria-describedby={nameError ? "group-name-error" : undefined}
+              onChange={(e) => {
+                setName(e.target.value)
+                if (nameError) setNameError(null)
+              }}
+            />
+            {nameError ? <FieldError id="group-name-error">{nameError}</FieldError> : null}
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="group-remark">备注</FieldLabel>
+            <Input id="group-remark" name="remark" autoComplete="off" value={remark} onChange={(e) => setRemark(e.target.value)} />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="group-lines">线路</FieldLabel>
+            <FieldDescription>成员会获得这里勾选的全部线路。</FieldDescription>
+            <LinePicker id="group-lines" lines={lines} value={ids} onChange={setIds} />
+          </Field>
+        </FieldGroup>
       </div>
+      <SheetFooter className="flex-row justify-end border-t">
+        <Button type="submit" disabled={saving}>
+          {saving ? <Spinner data-icon="inline-start" /> : null}
+          {group ? "保存" : "创建用户组"}
+        </Button>
+      </SheetFooter>
+    </form>
+  )
+}
 
-      {/* 错误提示 */}
-      {error && (
-        <div className="mb-4 rounded-lg border border-[hsl(var(--destructive))] bg-[hsl(var(--destructive))]/10 px-4 py-3 text-sm text-[hsl(var(--destructive))]">
-          {error}
-          <Button variant="ghost" size="sm" className="ml-2" onClick={fetchGroups}>
-            重试
+function Members({ group, onChanged }: { group: UserGroup; onChanged: () => void }) {
+  const onAuthError = useAuthErrorHandler()
+  const confirm = useConfirm()
+  const [members, setMembers] = React.useState<UserGroupMember[] | null>(null)
+  const [users, setUsers] = React.useState<User[]>([])
+  const [picked, setPicked] = React.useState<User[]>([])
+  const [adding, setAdding] = React.useState(false)
+  const anchor = useComboboxAnchor()
+
+  const load = React.useCallback(async () => {
+    try {
+      const [m, u] = await Promise.all([
+        api.get<UserGroupMembersResponse>(`/user-groups/${group.id}/members`),
+        api.get<UsersResponse>("/users?limit=1000"),
+      ])
+      setMembers(m.members)
+      setUsers(u.users.filter((x) => !x.is_admin))
+    } catch (e) {
+      if (!onAuthError(e)) toast.error(e instanceof Error ? e.message : "加载成员失败")
+      setMembers((m) => m ?? [])
+    }
+  }, [group.id, onAuthError])
+
+  React.useEffect(() => {
+    load()
+  }, [load])
+
+  const memberIds = new Set(members?.map((m) => m.user_id))
+  const candidates = users.filter((u) => !memberIds.has(u.id))
+
+  async function add() {
+    if (!picked.length) return
+    setAdding(true)
+    try {
+      for (const u of picked) await api.post(`/user-groups/${group.id}/members`, { user_id: u.id })
+      toast.success(`已加入 ${picked.length} 人`)
+      setPicked([])
+      await load()
+      onChanged()
+    } catch (e) {
+      if (!onAuthError(e)) toast.error(e instanceof Error ? e.message : "添加失败")
+    } finally {
+      setAdding(false)
+    }
+  }
+
+  function removeMember(m: UserGroupMember) {
+    confirm({
+      title: `把 ${m.username} 移出「${group.name}」？`,
+      description: "这个用户会失去来自本组的线路；单独给他开的线路不受影响。",
+      confirmText: "移出",
+      destructive: true,
+      onConfirm: async () => {
+        await api.del(`/user-groups/${group.id}/members/${m.user_id}`)
+        toast.success(`已移出 ${m.username}`)
+        await load()
+        onChanged()
+      },
+    })
+  }
+
+  return (
+    <div className="flex flex-col gap-4 p-4">
+      <Field>
+        <FieldLabel htmlFor="group-add-members">添加成员</FieldLabel>
+        <div className="flex items-start gap-2">
+          <Combobox
+            multiple
+            autoHighlight
+            items={candidates}
+            itemToStringLabel={(u: User) => u.username}
+            itemToStringValue={(u: User) => u.id}
+            isItemEqualToValue={(a: User, b: User) => a.id === b.id}
+            value={picked}
+            onValueChange={(v) => setPicked(v as User[])}
+          >
+            <ComboboxChips ref={anchor} className="flex-1">
+              <ComboboxValue>
+                {(values: User[]) => (
+                  <>
+                    {values.map((u) => (
+                      <ComboboxChip key={u.id}>{u.username}</ComboboxChip>
+                    ))}
+                    <ComboboxChipsInput id="group-add-members" placeholder={values.length ? "" : "搜索用户名"} />
+                  </>
+                )}
+              </ComboboxValue>
+            </ComboboxChips>
+            <ComboboxContent anchor={anchor}>
+              <ComboboxEmpty>没有可添加的用户</ComboboxEmpty>
+              <ComboboxList>
+                {(u: User) => (
+                  <ComboboxItem key={u.id} value={u}>
+                    {u.username}
+                  </ComboboxItem>
+                )}
+              </ComboboxList>
+            </ComboboxContent>
+          </Combobox>
+          <Button type="button" onClick={add} disabled={!picked.length || adding}>
+            {adding ? <Spinner data-icon="inline-start" /> : null}
+            加入
           </Button>
         </div>
+      </Field>
+
+      {members === null ? (
+        <div className="flex flex-col gap-2">
+          {Array.from({ length: 4 }, (_, i) => (
+            <Skeleton key={i} className="h-9 w-full" />
+          ))}
+        </div>
+      ) : members.length === 0 ? (
+        <p className="py-6 text-center text-sm text-muted-foreground">这个组还没有成员</p>
+      ) : (
+        <ul className="divide-y rounded-lg border" aria-label="成员">
+          {members.map((m) => (
+            <li key={m.user_id} className="flex items-center gap-2 px-3 py-2 text-sm">
+              <span className="min-w-0 flex-1 truncate">{m.username}</span>
+              <Button variant="ghost" size="icon-sm" aria-label={`移出 ${m.username}`} title="移出" onClick={() => removeMember(m)}>
+                <UserMinusIcon />
+              </Button>
+            </li>
+          ))}
+        </ul>
       )}
-
-      {/* 用户组 Table */}
-      <div className="rounded-lg border border-[hsl(var(--border))] overflow-hidden">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>名称</TableHead>
-              <TableHead>备注</TableHead>
-              <TableHead className="text-center">成员数</TableHead>
-              <TableHead className="text-center">Inbound 数</TableHead>
-              <TableHead className="text-right">操作</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {loading ? (
-              Array.from({ length: 4 }).map((_, i) => (
-                <TableRow key={i}>
-                  <TableCell><div className="h-4 w-28 animate-pulse rounded bg-[hsl(var(--muted))]" /></TableCell>
-                  <TableCell><div className="h-4 w-20 animate-pulse rounded bg-[hsl(var(--muted))]" /></TableCell>
-                  <TableCell className="text-center"><div className="mx-auto h-4 w-8 animate-pulse rounded bg-[hsl(var(--muted))]" /></TableCell>
-                  <TableCell className="text-center"><div className="mx-auto h-4 w-8 animate-pulse rounded bg-[hsl(var(--muted))]" /></TableCell>
-                  <TableCell className="text-right"><div className="ml-auto h-7 w-24 animate-pulse rounded bg-[hsl(var(--muted))]" /></TableCell>
-                </TableRow>
-              ))
-            ) : groups.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={5} className="h-32 text-center text-[hsl(var(--muted-foreground))]">
-                  暂无用户组，点击「+ New Group」创建
-                </TableCell>
-              </TableRow>
-            ) : (
-              groups.map((group) => {
-                const inboundCount = group.inbound_ids
-                  ? group.inbound_ids.split(",").filter(Boolean).length
-                  : 0;
-                const isSyncing = syncingIds.has(group.id);
-
-                return (
-                  <TableRow
-                    key={group.id}
-                    className="cursor-pointer"
-                    onClick={() => openMemberSheet(group)}
-                  >
-                    <TableCell className="font-medium">{group.name}</TableCell>
-                    <TableCell className="text-[hsl(var(--muted-foreground))] text-sm">
-                      {group.remark || "—"}
-                    </TableCell>
-                    <TableCell className="text-center text-sm">{group.member_count ?? "—"}</TableCell>
-                    <TableCell className="text-center text-sm">{inboundCount}</TableCell>
-                    <TableCell className="text-right">
-                      {/* 阻止点击冒泡到行 */}
-                      <div
-                        className="flex items-center justify-end gap-1"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 w-7 p-0"
-                          title="同步"
-                          disabled={isSyncing}
-                          onClick={(e) => handleSync(group, e)}
-                        >
-                          <IconSync className={`h-3.5 w-3.5 ${isSyncing ? "animate-spin" : ""}`} />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 w-7 p-0"
-                          title="编辑"
-                          onClick={(e) => { e.stopPropagation(); openEditDialog(group); }}
-                        >
-                          <IconEdit className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 w-7 p-0 text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--destructive))]"
-                          title="删除"
-                          onClick={(e) => { e.stopPropagation(); openDeleteDialog(group); }}
-                        >
-                          <IconTrash className="h-3.5 w-3.5" />
-                        </Button>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                );
-              })
-            )}
-          </TableBody>
-        </Table>
-      </div>
-
-      {/* 成员管理 Sheet */}
-      <MemberSheet
-        group={sheetGroup}
-        open={sheetOpen}
-        onOpenChange={setSheetOpen}
-        allPlans={allPlans}
-        handleAuthError={handleAuthError}
-      />
-
-      {/* 新建/编辑 Dialog */}
-      <GroupFormDialog
-        open={formOpen}
-        onOpenChange={setFormOpen}
-        group={editingGroup}
-        allInbounds={allInbounds}
-        allNodes={allNodes}
-        allHosts={allHosts}
-        onSaved={fetchGroups}
-        handleAuthError={handleAuthError}
-      />
-
-      {/* 删除 Confirm */}
-      <ConfirmDialog
-        open={deleteOpen}
-        onOpenChange={(v) => {
-          setDeleteOpen(v);
-          if (!v) setDeletingGroup(null);
-        }}
-        title="删除用户组"
-        description={`确定要删除用户组「${deletingGroup?.name}」吗？此操作不可撤销。`}
-        confirmLabel="删除"
-        onConfirm={handleDelete}
-      />
+      {members?.length ? (
+        <p className="text-xs text-muted-foreground">
+          共 <Badge variant="secondary">{members.length}</Badge> 人
+        </p>
+      ) : null}
     </div>
-  );
+  )
 }

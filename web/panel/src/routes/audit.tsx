@@ -1,752 +1,403 @@
-import { useEffect, useState, useCallback, useMemo } from "react";
-import {
-  Card,
-  CardHeader,
-  CardTitle,
-  CardContent,
-  Button,
-  Input,
-  Label,
-  Table,
-  TableHeader,
-  TableBody,
-  TableRow,
-  TableHead,
-  TableCell,
-  Switch,
-  Select,
-  SelectTrigger,
-  SelectValue,
-  SelectContent,
-  SelectItem,
-  Tabs,
-  TabsList,
-  TabsTrigger,
-  TabsContent,
-  toast,
-} from "@/components/ui";
-import { api } from "@/lib/api";
-import { copyText } from "@/lib/clipboard";
-import { useAuthErrorHandler } from "@/hooks/useAuthErrorHandler";
+import * as React from "react"
+import { format, isToday, isValid, parseISO } from "date-fns"
+import { RefreshCwIcon, ScrollTextIcon, XIcon } from "lucide-react"
+import { toast } from "sonner"
 
-// ── 类型定义 ─────────────────────────────────────────────────────
+import { CopyButton } from "@/components/copy-button"
+import { LoadError } from "@/components/load-error"
+import { Page, PageHeader, TableFrame, Toolbar } from "@/components/page"
+import { StatusBadge, type Tone } from "@/components/status-badge"
+import { Button } from "@/components/ui/button"
+import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList } from "@/components/ui/combobox"
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Skeleton } from "@/components/ui/skeleton"
+import { Spinner } from "@/components/ui/spinner"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { useAuthErrorHandler } from "@/hooks/useAuthErrorHandler"
+import { api } from "@/lib/api"
+import { useLines } from "@/lib/lines"
+import { cn } from "@/lib/utils"
 
-interface AuditEntry {
-  id: number;
-  node_id: string;
-  username: string;
-  source_ip: string;
-  source_port: string;
-  remote_ip: string;
-  protocol: string;
-  inbound_tag: string;
-  destination: string;
-  route_tag: string;
-  created_at: string;
+/** 后端 `Entry`（crates/panel/src/http/audit.rs）：节点上报的一次连接。 */
+type Entry = {
+  id: number
+  node_id: string
+  /** 用户名；旧节点上报的是 `用户名@…`，筛选按 `@` 前的部分 */
+  username: string
+  source_ip: string
+  source_port: string
+  /** tcp / udp */
+  network: string
+  /** 客户端请求的目标，host:port */
+  destination: string
+  /** 实际连接的 IP */
+  remote_ip: string
+  outcome: string
+  protocol: string
+  inbound_tag: string
+  created_at: string
 }
 
-interface AuditLogsResponse {
-  entries: AuditEntry[];
+/** 后端只留 24 小时，所以最长就是 24 小时。 */
+const RANGES = [
+  { value: "1", label: "1 小时" },
+  { value: "6", label: "6 小时" },
+  { value: "24", label: "24 小时" },
+]
+
+/** 后端单次最多返回 500 条。 */
+const PAGE = 500
+
+// 面板写入的取值见 crates/panel/src/hub.rs（direct / block / failed / rejected）
+const OUTCOME: Record<string, { label: string; tone: Tone; hint: string }> = {
+  direct: { label: "已转发", tone: "success", hint: "正常连上目标" },
+  failed: { label: "连接失败", tone: "warning", hint: "解析域名或连接目标失败" },
+  rejected: { label: "已拒绝", tone: "warning", hint: "超出用户限制，被节点拒绝" },
+  block: { label: "已拦截", tone: "destructive", hint: "目标是节点本机或内网地址，被节点拦下" },
+}
+const outcomeOf = (o: string) => OUTCOME[o] ?? { label: o || "—", tone: "muted" as Tone, hint: o ? `未知结果：${o}` : "没有上报结果" }
+
+const userOf = (e: Entry) => e.username.split("@")[0] || e.username
+const sourceOf = (e: Entry) => {
+  if (!e.source_ip) return "—"
+  const ip = e.source_ip.includes(":") ? `[${e.source_ip}]` : e.source_ip
+  return e.source_port ? `${ip}:${e.source_port}` : e.source_ip
 }
 
-type RuleType = "domain_keyword" | "port" | "ip";
-
-interface Rule {
-  id: string;
-  type: RuleType;
-  value: string;
-  enabled: boolean;
-  created_at: string;
+function time(v: string, withDate = false) {
+  const d = parseISO(v)
+  if (!isValid(d)) return "—"
+  return format(d, withDate ? "yyyy-MM-dd HH:mm:ss" : isToday(d) ? "HH:mm:ss" : "MM-dd HH:mm:ss")
 }
 
-interface RulesResponse {
-  rules: Rule[];
-}
-
-interface UsersResponse {
-  users: Array<{ username: string }>;
-}
-
-interface NodesResponse {
-  nodes: Array<{ id: string; name: string }>;
-}
-
-// ── 时间范围快捷选项 ──────────────────────────────────────────────
-
-const TIME_RANGE_OPTIONS = [
-  { label: "最近 1 小时", hours: 1 },
-  { label: "最近 6 小时", hours: 6 },
-  { label: "最近 12 小时", hours: 12 },
-  { label: "最近 24 小时", hours: 24 },
-] as const;
-
-// 规则类型映射
-const RULE_TYPE_LABELS: Record<RuleType, string> = {
-  domain_keyword: "域名关键词",
-  port: "端口",
-  ip: "IP",
-};
-
-const RULE_TYPE_PLACEHOLDERS: Record<RuleType, string> = {
-  domain_keyword: "如 torrent",
-  port: "如 22",
-  ip: "如 1.2.3.4",
-};
-
-// ── 类型：用户分析 ────────────────────────────────────────────────
-
-interface UserAnalysis {
-  username: string;
-  connections: number;
-  distinct_ips: number;
-  total_bytes: number;
-  last_seen: string;
-}
-
-// ── 工具函数 ─────────────────────────────────────────────────────
-
-function formatBytes(n: number): string {
-  if (n >= 1024 ** 3) return (n / 1024 ** 3).toFixed(1) + " GB";
-  if (n >= 1024 ** 2) return (n / 1024 ** 2).toFixed(1) + " MB";
-  if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
-  return n + " B";
-}
-
-function formatTime(iso: string): string {
-  try {
-    return new Date(iso).toLocaleString("zh-CN", {
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  } catch {
-    return iso;
-  }
-}
-
-function buildQuery(params: Record<string, string>): string {
-  const qs = Object.entries(params)
-    .filter(([, v]) => v.trim() !== "")
-    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
-    .join("&");
-  return qs ? `?${qs}` : "";
-}
-
-// ── 历史日志子组件 ────────────────────────────────────────────────
-
-function AuditLogsTab() {
-  const handleAuthError = useAuthErrorHandler();
-
-  // 筛选状态
-  const [selectedHours, setSelectedHours] = useState<number>(1);
-  const [username, setUsername] = useState("");
-  const [nodeId, setNodeId] = useState("");
-
-  // 数据状态
-  const [entries, setEntries] = useState<AuditEntry[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  // DB 总条数
-  const [totalCount, setTotalCount] = useState<number | null>(null);
-
-  // 用户下拉列表状态：null 表示加载失败，降级为 Input
-  const [userList, setUserList] = useState<string[] | null>(null);
-  // 节点下拉列表状态：null 表示加载失败，降级为 Input
-  const [nodeList, setNodeList] = useState<Array<{ id: string; name: string }> | null>(null);
-  const nodeNames = useMemo(
-    () => new Map((nodeList ?? []).map((node) => [node.id, node.name])),
-    [nodeList]
-  );
-
-  // 挂载时加载用户列表、节点列表和 DB 总条数
-  useEffect(() => {
-    api.get<{ users: string[] }>("/audit/users")
-      .then((data) => setUserList(data.users ?? []))
-      .catch(() => setUserList(null));
-
-    api.get<NodesResponse>("/nodes")
-      .then((data) => setNodeList(data.nodes ?? []))
-      .catch(() => setNodeList(null));
-
-    api.get<{ count: number }>("/audit/count")
-      .then((data) => setTotalCount(data.count))
-      .catch(() => setTotalCount(null));
-  }, []);
-
-  const fetchLogs = useCallback(async () => {
-    setLoading(true);
-    try {
-      const since = new Date(Date.now() - selectedHours * 3600 * 1000).toISOString();
-      const until = new Date().toISOString();
-
-      const params: Record<string, string> = { since, until };
-      const effectiveUsername = username === "__all__" ? "" : username.trim();
-      const effectiveNodeId = nodeId === "__all__" ? "" : nodeId.trim();
-      if (effectiveUsername) params.username = effectiveUsername;
-      if (effectiveNodeId) params.node_id = effectiveNodeId;
-
-      const query = buildQuery(params);
-      const data = await api.get<AuditLogsResponse>(`/audit/logs${query}`);
-      // 按时间降序排列
-      const sorted = [...(data.entries ?? [])].sort(
-        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-      );
-      setEntries(sorted);
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      toast((err as Error).message || "加载失败", "error");
-    } finally {
-      setLoading(false);
-    }
-  }, [selectedHours, username, nodeId, handleAuthError]);
-
-  // 首次加载
-  useEffect(() => {
-    fetchLogs();
-  }, [fetchLogs]);
-
-  const copyAsText = useCallback(async () => {
-    if (entries.length === 0) return;
-    const lines = entries.map((e) =>
-      [
-        formatTime(e.created_at),
-        e.username || "-",
-        e.source_ip || "-",
-        e.source_port || "-",
-        e.protocol || "-",
-        e.destination || "-",
-        nodeNames.get(e.node_id) || e.node_id || "-",
-        e.route_tag || "-",
-      ].join("\t")
-    );
-    const text = ["时间\t用户\t源IP\t源端口\t协议\t目标地址\t节点\t路由出口", ...lines].join("\n");
-    try {
-      await copyText(text);
-      toast(`${entries.length} 条记录已复制到剪贴板`, "success");
-    } catch {
-      toast("复制失败，请手动选中内容复制", "error");
-    }
-  }, [entries, nodeNames]);
-
-  return (
-    <div className="space-y-4">
-      {/* 筛选栏 */}
-      <Card>
-        <CardHeader>
-          <CardTitle>
-            流量审计日志
-            {totalCount !== null && (
-              <span className="ml-2 text-sm font-normal text-muted-foreground">
-                数据库共 {totalCount} 条
-              </span>
-            )}
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="flex flex-wrap gap-4 items-end">
-            {/* 时间范围快捷选项 */}
-            <div className="space-y-1">
-              <Label>时间范围</Label>
-              <div className="flex gap-2">
-                {TIME_RANGE_OPTIONS.map((opt) => (
-                  <Button
-                    key={opt.hours}
-                    variant={selectedHours === opt.hours ? "default" : "outline"}
-                    size="sm"
-                    onClick={() => setSelectedHours(opt.hours)}
-                  >
-                    {opt.label}
-                  </Button>
-                ))}
-              </div>
-            </div>
-
-            {/* 用户名：有列表时用下拉，否则降级为 Input */}
-            <div className="space-y-1">
-              <Label htmlFor="audit-username">用户名</Label>
-              {userList !== null ? (
-                <Select value={username} onValueChange={setUsername}>
-                  <SelectTrigger id="audit-username" className="w-40">
-                    <SelectValue placeholder="全部" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__all__">全部</SelectItem>
-                    {userList.map((u) => (
-                      <SelectItem key={u} value={u}>
-                        {u}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              ) : (
-                <Input
-                  id="audit-username"
-                  placeholder="可选"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  className="w-40"
-                  onKeyDown={(e) => e.key === "Enter" && fetchLogs()}
-                />
-              )}
-            </div>
-
-            {/* 节点：有列表时用下拉，否则降级为 Input */}
-            <div className="space-y-1">
-              <Label htmlFor="audit-node-id">节点</Label>
-              {nodeList !== null ? (
-                <Select value={nodeId} onValueChange={setNodeId}>
-                  <SelectTrigger id="audit-node-id" className="w-40">
-                    <SelectValue placeholder="全部" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="__all__">全部</SelectItem>
-                    {nodeList.map((n) => (
-                      <SelectItem key={n.id} value={n.id}>
-                        {n.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              ) : (
-                <Input
-                  id="audit-node-id"
-                  placeholder="可选"
-                  value={nodeId}
-                  onChange={(e) => setNodeId(e.target.value)}
-                  className="w-40"
-                  onKeyDown={(e) => e.key === "Enter" && fetchLogs()}
-                />
-              )}
-            </div>
-
-            {/* 查询按钮 */}
-            <Button onClick={fetchLogs} disabled={loading}>
-              {loading ? "查询中..." : "查询"}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* 结果表格 */}
-      <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
-          <CardTitle>
-            查询结果
-            {!loading && (
-              <span className="ml-2 text-sm font-normal text-muted-foreground">
-                共 {entries.length} 条
-              </span>
-            )}
-          </CardTitle>
-          {entries.length > 0 && (
-            <Button variant="outline" size="sm" onClick={copyAsText}>
-              复制为文本
-            </Button>
-          )}
-        </CardHeader>
-        <CardContent className="p-0">
-          {entries.length === 0 && !loading ? (
-            <div className="flex items-center justify-center py-16 text-muted-foreground text-sm">
-              暂无数据
-            </div>
-          ) : (
-            <Table containerClassName="max-h-[600px]">
-              <TableHeader className="sticky top-0 z-10 bg-[hsl(var(--card))]">
-                <TableRow>
-                  <TableHead>时间</TableHead>
-                  <TableHead>用户</TableHead>
-                  <TableHead>源 IP</TableHead>
-                  <TableHead>源端口</TableHead>
-                  <TableHead>协议</TableHead>
-                  <TableHead>目标地址</TableHead>
-                  <TableHead>节点</TableHead>
-                  <TableHead>路由出口</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {entries.map((entry) => (
-                  <TableRow key={entry.id}>
-                    <TableCell className="whitespace-nowrap text-sm">
-                      {formatTime(entry.created_at)}
-                    </TableCell>
-                    <TableCell className="text-sm">{entry.username || "-"}</TableCell>
-                    <TableCell className="font-mono text-sm">{entry.source_ip || "-"}</TableCell>
-                    <TableCell className="font-mono text-sm">{entry.source_port || "-"}</TableCell>
-                    <TableCell className="text-sm">{entry.protocol || "-"}</TableCell>
-                    <TableCell className="font-mono text-sm min-w-64">{entry.destination || "-"}</TableCell>
-                    <TableCell className="whitespace-nowrap text-sm">
-                      {nodeNames.get(entry.node_id) || entry.node_id || "-"}
-                    </TableCell>
-                    <TableCell className="text-sm">{entry.route_tag || "-"}</TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </CardContent>
-      </Card>
-    </div>
-  );
-}
-
-// ── 告警规则子组件 ────────────────────────────────────────────────
-
-function AlertRulesTab() {
-
-  // 规则列表状态
-  const [rules, setRules] = useState<Rule[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  // 新增表单状态
-  const [newType, setNewType] = useState<RuleType>("domain_keyword");
-  const [newValue, setNewValue] = useState("");
-  const [adding, setAdding] = useState(false);
-
-  // 正在切换启用状态的规则 ID 集合
-  const [togglingIds, setTogglingIds] = useState<Set<string>>(new Set());
-  // 正在删除的规则 ID 集合
-  const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set());
-
-  const handleAuthError = useAuthErrorHandler();
-
-  const fetchRules = useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await api.get<RulesResponse>("/audit/rules");
-      setRules(data.rules ?? []);
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      toast((err as Error).message || "加载规则失败", "error");
-    } finally {
-      setLoading(false);
-    }
-  }, [handleAuthError]);
-
-  useEffect(() => {
-    fetchRules();
-  }, [fetchRules]);
-
-  // 新增规则
-  const handleAdd = useCallback(async () => {
-    const trimmed = newValue.trim();
-    if (!trimmed) {
-      toast("请填写规则值", "error");
-      return;
-    }
-    setAdding(true);
-    try {
-      const created = await api.post<Rule>("/audit/rules", {
-        type: newType,
-        value: trimmed,
-      });
-      setRules((prev) => [created, ...prev]);
-      setNewValue("");
-      toast("规则已添加", "success");
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      toast((err as Error).message || "添加失败", "error");
-    } finally {
-      setAdding(false);
-    }
-  }, [newType, newValue, handleAuthError]);
-
-  // 切换启用/禁用
-  const handleToggle = useCallback(
-    async (rule: Rule) => {
-      setTogglingIds((prev) => new Set(prev).add(rule.id));
-      try {
-        await api.post<Rule>(`/audit/rules/${rule.id}`, { enabled: !rule.enabled });
-        setRules((prev) =>
-          prev.map((r) => (r.id === rule.id ? { ...r, enabled: !r.enabled } : r))
-        );
-      } catch (err) {
-        if (handleAuthError(err)) return;
-        toast((err as Error).message || "操作失败", "error");
-      } finally {
-        setTogglingIds((prev) => {
-          const next = new Set(prev);
-          next.delete(rule.id);
-          return next;
-        });
-      }
-    },
-    [handleAuthError]
-  );
-
-  // 删除规则
-  const handleDelete = useCallback(
-    async (id: string) => {
-      setDeletingIds((prev) => new Set(prev).add(id));
-      try {
-        await api.del(`/audit/rules/${id}`);
-        setRules((prev) => prev.filter((r) => r.id !== id));
-        toast("规则已删除", "success");
-      } catch (err) {
-        if (handleAuthError(err)) return;
-        toast((err as Error).message || "删除失败", "error");
-      } finally {
-        setDeletingIds((prev) => {
-          const next = new Set(prev);
-          next.delete(id);
-          return next;
-        });
-      }
-    },
-    [handleAuthError]
-  );
-
-  return (
-    <div className="space-y-4">
-      {/* 新增规则表单 */}
-      <Card>
-        <CardHeader>
-          <CardTitle>新增规则</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="flex flex-wrap gap-4 items-end">
-            {/* 类型选择 */}
-            <div className="space-y-1">
-              <Label htmlFor="rule-type">类型</Label>
-              <Select
-                value={newType}
-                onValueChange={(v) => setNewType(v as RuleType)}
-              >
-                <SelectTrigger id="rule-type" className="w-36">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="domain_keyword">域名关键词</SelectItem>
-                  <SelectItem value="port">端口</SelectItem>
-                  <SelectItem value="ip">IP</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            {/* 值输入框 */}
-            <div className="space-y-1">
-              <Label htmlFor="rule-value">值</Label>
-              <Input
-                id="rule-value"
-                placeholder={RULE_TYPE_PLACEHOLDERS[newType]}
-                value={newValue}
-                onChange={(e) => setNewValue(e.target.value)}
-                className="w-52"
-                onKeyDown={(e) => e.key === "Enter" && handleAdd()}
-              />
-            </div>
-
-            {/* 添加按钮 */}
-            <Button onClick={handleAdd} disabled={adding}>
-              {adding ? "添加中..." : "添加"}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* 规则列表 */}
-      <Card>
-        <CardHeader>
-          <CardTitle>
-            规则列表
-            {!loading && (
-              <span className="ml-2 text-sm font-normal text-muted-foreground">
-                共 {rules.length} 条
-              </span>
-            )}
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="p-0">
-          {rules.length === 0 && !loading ? (
-            <div className="flex items-center justify-center py-16 text-muted-foreground text-sm">
-              暂无规则
-            </div>
-          ) : (
-            <Table containerClassName="max-h-[600px]">
-              <TableHeader className="sticky top-0 z-10 bg-[hsl(var(--card))]">
-                <TableRow>
-                  <TableHead>类型</TableHead>
-                  <TableHead>值</TableHead>
-                  <TableHead>创建时间</TableHead>
-                  <TableHead>状态</TableHead>
-                  <TableHead className="text-right">操作</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rules.map((rule) => (
-                  <TableRow key={rule.id}>
-                    <TableCell className="text-sm">
-                      {RULE_TYPE_LABELS[rule.type] ?? rule.type}
-                    </TableCell>
-                    <TableCell className="font-mono text-sm">{rule.value}</TableCell>
-                    <TableCell className="whitespace-nowrap text-sm text-muted-foreground">
-                      {formatTime(rule.created_at)}
-                    </TableCell>
-                    <TableCell>
-                      <Switch
-                        checked={rule.enabled}
-                        disabled={togglingIds.has(rule.id)}
-                        onCheckedChange={() => handleToggle(rule)}
-                        aria-label={rule.enabled ? "禁用规则" : "启用规则"}
-                      />
-                    </TableCell>
-                    <TableCell className="text-right">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={deletingIds.has(rule.id)}
-                        onClick={() => handleDelete(rule.id)}
-                      >
-                        {deletingIds.has(rule.id) ? "删除中..." : "删除"}
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </CardContent>
-      </Card>
-    </div>
-  );
-}
-
-// ── 用户分析子组件 ────────────────────────────────────────────────
-
-function AnalysisTab() {
-  const handleAuthError = useAuthErrorHandler();
-  const [selectedHours, setSelectedHours] = useState<number>(24);
-  const [users, setUsers] = useState<UserAnalysis[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  const fetchAnalysis = useCallback(async () => {
-    setLoading(true);
-    try {
-      const since = new Date(Date.now() - selectedHours * 3600 * 1000).toISOString();
-      const until = new Date().toISOString();
-      const data = await api.get<{ users: UserAnalysis[] }>(
-        `/audit/analysis?since=${encodeURIComponent(since)}&until=${encodeURIComponent(until)}`
-      );
-      setUsers(data.users ?? []);
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      toast((err as Error).message || "加载失败", "error");
-    } finally {
-      setLoading(false);
-    }
-  }, [selectedHours, handleAuthError]);
-
-  useEffect(() => { fetchAnalysis(); }, [fetchAnalysis]);
-
-  return (
-    <div className="space-y-4">
-      <Card>
-        <CardHeader><CardTitle>用户行为分析</CardTitle></CardHeader>
-        <CardContent>
-          <div className="flex flex-wrap gap-4 items-end">
-            <div className="space-y-1">
-              <Label>时间范围</Label>
-              <div className="flex gap-2">
-                {TIME_RANGE_OPTIONS.map((opt) => (
-                  <Button
-                    key={opt.hours}
-                    variant={selectedHours === opt.hours ? "default" : "outline"}
-                    size="sm"
-                    onClick={() => setSelectedHours(opt.hours)}
-                  >
-                    {opt.label}
-                  </Button>
-                ))}
-              </div>
-            </div>
-            <Button onClick={fetchAnalysis} disabled={loading}>
-              {loading ? "分析中..." : "分析"}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>
-            用户汇总
-            {!loading && (
-              <span className="ml-2 text-sm font-normal text-muted-foreground">
-                共 {users.length} 个用户
-              </span>
-            )}
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="p-0">
-          <p className="px-4 pt-3 pb-1 text-xs text-muted-foreground">
-            独立 IP 数 &gt; 3 可能存在账号共享，建议核查
-          </p>
-          {users.length === 0 && !loading ? (
-            <div className="flex items-center justify-center py-16 text-muted-foreground text-sm">
-              暂无数据
-            </div>
-          ) : (
-            <Table containerClassName="max-h-[600px]">
-                <TableHeader className="sticky top-0 z-10 bg-[hsl(var(--card))]">
-                  <TableRow>
-                    <TableHead>用户</TableHead>
-                    <TableHead>独立 IP 数</TableHead>
-                    <TableHead>连接数</TableHead>
-                    <TableHead>时间段流量</TableHead>
-                    <TableHead>最近活跃</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {users.map((u) => (
-                    <TableRow key={u.username}>
-                      <TableCell className="text-sm font-medium">{u.username}</TableCell>
-                      <TableCell className={`text-sm font-mono font-semibold ${u.distinct_ips > 3 ? "text-orange-500" : ""}`}>
-                        {u.distinct_ips}
-                      </TableCell>
-                      <TableCell className="text-sm font-mono">{u.connections}</TableCell>
-                      <TableCell className="text-sm font-mono">
-                        {u.total_bytes > 0 ? formatBytes(u.total_bytes) : "-"}
-                      </TableCell>
-                      <TableCell className="text-sm whitespace-nowrap">
-                        {formatTime(u.last_seen)}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-          )}
-        </CardContent>
-      </Card>
-    </div>
-  );
-}
-
-// ── 页面组件 ─────────────────────────────────────────────────────
+type Window = { since: string; until: string }
 
 export default function AuditPage() {
+  const onAuthError = useAuthErrorHandler()
+  const { lines, nodes } = useLines()
+  const [hours, setHours] = React.useState("1")
+  const [username, setUsername] = React.useState<string | null>(null)
+  const [nodeId, setNodeId] = React.useState<string | null>(null)
+  const [refreshKey, setRefreshKey] = React.useState(0)
+
+  const [entries, setEntries] = React.useState<Entry[] | null>(null)
+  const [error, setError] = React.useState<string | null>(null)
+  const [loading, setLoading] = React.useState(true)
+  const [loadingMore, setLoadingMore] = React.useState(false)
+  const [hasMore, setHasMore] = React.useState(false)
+  const [win, setWin] = React.useState<Window | null>(null)
+  const [users, setUsers] = React.useState<string[]>([])
+  const [total, setTotal] = React.useState<number | null>(null)
+  // 一次查询固定一个时间窗，翻页用 offset；新查询发出后，旧的结果一律丢掉
+  const req = React.useRef(0)
+  const fetched = React.useRef(0)
+
+  const nodeName = React.useMemo(() => new Map(nodes.map((n) => [n.id, n.name])), [nodes])
+  const lineName = React.useMemo(() => new Map(lines.map((l) => [`${l.inbound.node_id}\u0000${l.inbound.tag}`, l.label])), [lines])
+  const nodeItems = React.useMemo(
+    () => [{ label: "全部节点", value: null as string | null }, ...nodes.map((n) => ({ label: n.name, value: n.id as string | null }))],
+    [nodes]
+  )
+
+  const fetchPage = React.useCallback(
+    (w: Window, offset: number) => {
+      const p = new URLSearchParams({ since: w.since, until: w.until, limit: String(PAGE), offset: String(offset) })
+      if (username) p.set("username", username)
+      if (nodeId) p.set("node_id", nodeId)
+      return api.get<{ entries: Entry[] | null }>(`/audit/logs?${p}`).then((r) => r.entries ?? [])
+    },
+    [username, nodeId]
+  )
+
+  React.useEffect(() => {
+    const until = new Date()
+    const w = { since: new Date(until.getTime() - Number(hours) * 3600_000).toISOString(), until: until.toISOString() }
+    const id = ++req.current
+    setLoading(true)
+    setLoadingMore(false)
+    fetchPage(w, 0)
+      .then((rows) => {
+        if (id !== req.current) return
+        setWin(w)
+        setEntries(rows)
+        fetched.current = rows.length
+        setHasMore(rows.length === PAGE)
+        setError(null)
+      })
+      .catch((e) => {
+        if (id !== req.current || onAuthError(e)) return
+        setEntries(null)
+        setError(e instanceof Error ? e.message : "加载失败")
+      })
+      .finally(() => id === req.current && setLoading(false))
+  }, [hours, fetchPage, refreshKey, onAuthError])
+
+  // 筛选用的用户列表和总条数，进页面和点刷新时取
+  React.useEffect(() => {
+    api
+      .get<{ users: string[] | null }>("/audit/users")
+      .then((r) => setUsers(r.users ?? []))
+      .catch((e) => onAuthError(e))
+    api
+      .get<{ count: number }>("/audit/count")
+      .then((r) => setTotal(r.count))
+      .catch((e) => onAuthError(e))
+  }, [refreshKey, onAuthError])
+
+  async function loadMore() {
+    if (!win || !entries) return
+    const id = req.current
+    setLoadingMore(true)
+    try {
+      const rows = await fetchPage(win, fetched.current)
+      if (id !== req.current) return
+      fetched.current += rows.length
+      // 翻页期间节点补报了更早的记录会让 offset 错位，按 id 去重
+      const seen = new Set(entries.map((e) => e.id))
+      setEntries([...entries, ...rows.filter((r) => !seen.has(r.id))])
+      setHasMore(rows.length === PAGE)
+    } catch (e) {
+      if (!onAuthError(e)) toast.error(e instanceof Error ? e.message : "加载失败")
+    } finally {
+      if (id === req.current) setLoadingMore(false)
+    }
+  }
+
+  const filtered = !!username || !!nodeId
+  function clearFilters() {
+    setUsername(null)
+    setNodeId(null)
+  }
+
+  const nodeLabel = (id: string) => nodeName.get(id) ?? id
+  const lineLabel = (e: Entry) => lineName.get(`${e.node_id}\u0000${e.inbound_tag}`) ?? e.inbound_tag
+
+  const tsv = React.useMemo(() => {
+    if (!entries?.length) return ""
+    const head = ["时间", "用户", "来源", "目标", "网络", "实际 IP", "线路", "节点", "结果"]
+    const rows = entries.map((e) =>
+      [
+        time(e.created_at, true),
+        userOf(e),
+        sourceOf(e),
+        e.destination || "—",
+        e.network.toUpperCase() || "—",
+        e.remote_ip || "—",
+        lineLabel(e) || "—",
+        nodeLabel(e.node_id),
+        outcomeOf(e.outcome).label,
+      ].join("\t")
+    )
+    return [head.join("\t"), ...rows].join("\n")
+  }, [entries, nodeName, lineName]) // lineLabel / nodeLabel 只依赖这两张表
+
   return (
-    <div className="p-6 space-y-4">
-      <Tabs defaultValue="logs">
-        <TabsList>
-          <TabsTrigger value="logs">历史日志</TabsTrigger>
-          <TabsTrigger value="rules">告警规则</TabsTrigger>
-          <TabsTrigger value="analysis">用户分析</TabsTrigger>
-        </TabsList>
+    <Page className="md:h-[calc(100svh-3.5rem)] md:min-h-[32rem] md:flex-none">
+      <PageHeader
+        title="访问记录"
+        description={
+          <>
+            节点上报的每次用户连接，只保留最近 24 小时
+            {total !== null ? <span className="tabular-nums">（现有 {total.toLocaleString("zh-CN")} 条）</span> : null}。
+          </>
+        }
+        actions={
+          <>
+            {tsv ? (
+              <CopyButton value={tsv} variant="outline" size="default">
+                复制结果
+              </CopyButton>
+            ) : null}
+            <Button variant="outline" onClick={() => setRefreshKey((k) => k + 1)} disabled={loading}>
+              {loading && entries ? <Spinner data-icon="inline-start" /> : <RefreshCwIcon data-icon="inline-start" />}
+              刷新
+            </Button>
+          </>
+        }
+      />
 
-        <TabsContent value="logs">
-          <AuditLogsTab />
-        </TabsContent>
+      <Toolbar>
+        <ToggleGroup
+          aria-label="时间范围"
+          variant="outline"
+          spacing={0}
+          value={[hours]}
+          onValueChange={(v) => v[0] && setHours(v[0])}
+        >
+          {RANGES.map((r) => (
+            <ToggleGroupItem key={r.value} value={r.value}>
+              {r.label}
+            </ToggleGroupItem>
+          ))}
+        </ToggleGroup>
+        <Combobox items={users} value={username} onValueChange={(v) => setUsername((v as string | null) || null)} autoHighlight>
+          <ComboboxInput aria-label="用户" placeholder="全部用户" className="w-44" showClear={!!username} />
+          <ComboboxContent>
+            <ComboboxEmpty>24 小时内没有这个用户的记录</ComboboxEmpty>
+            <ComboboxList>
+              {(u: string) => (
+                <ComboboxItem key={u} value={u}>
+                  {u}
+                </ComboboxItem>
+              )}
+            </ComboboxList>
+          </ComboboxContent>
+        </Combobox>
+        <Select items={nodeItems} value={nodeId} onValueChange={(v) => setNodeId((v as string | null) ?? null)}>
+          <SelectTrigger aria-label="节点" className="w-40">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {nodeItems.map((i) => (
+              <SelectItem key={i.value ?? "all"} value={i.value}>
+                {i.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        {filtered ? (
+          <Button variant="ghost" onClick={clearFilters}>
+            <XIcon data-icon="inline-start" />
+            清除筛选
+          </Button>
+        ) : null}
+        <p className="ml-auto text-sm text-muted-foreground tabular-nums" aria-live="polite">
+          {entries && !loading ? `${entries.length.toLocaleString("zh-CN")}${hasMore ? "+" : ""} 条` : ""}
+        </p>
+      </Toolbar>
 
-        <TabsContent value="rules">
-          <AlertRulesTab />
-        </TabsContent>
-
-        <TabsContent value="analysis">
-          <AnalysisTab />
-        </TabsContent>
-      </Tabs>
-    </div>
-  );
+      {error && !entries ? (
+        <LoadError message={error} onRetry={() => setRefreshKey((k) => k + 1)} />
+      ) : !entries ? (
+        <TableFrame>
+          <div className="flex flex-col gap-3 p-4" aria-hidden>
+            {Array.from({ length: 8 }, (_, i) => (
+              <Skeleton key={i} className="h-6 w-full" />
+            ))}
+          </div>
+        </TableFrame>
+      ) : entries.length === 0 ? (
+        <Empty className="border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <ScrollTextIcon />
+            </EmptyMedia>
+            <EmptyTitle>这段时间没有访问记录</EmptyTitle>
+            <EmptyDescription>
+              {filtered ? "换个时间范围，或清除用户、节点筛选再看。" : "用户通过节点上网时，节点会把连接记录上报到这里。"}
+            </EmptyDescription>
+          </EmptyHeader>
+          {filtered ? (
+            <EmptyContent>
+              <Button variant="outline" onClick={clearFilters}>
+                清除筛选
+              </Button>
+            </EmptyContent>
+          ) : null}
+        </Empty>
+      ) : (
+        <TableFrame className="flex min-h-0 flex-col">
+          <div
+            role="region"
+            aria-label="访问记录列表"
+            aria-busy={loading || undefined}
+            tabIndex={0}
+            className={cn(
+              "max-h-[75svh] min-h-0 overflow-auto outline-none focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:ring-inset md:max-h-none",
+              // 外层负责滚动，表头才能贴住顶部
+              "[&>[data-slot=table-container]]:overflow-visible",
+              loading && "opacity-60 transition-opacity"
+            )}
+          >
+            <Table>
+              <TableHeader className="sticky top-0 z-10 bg-card [&_th]:shadow-[inset_0_-1px_0_var(--color-border)] [&_tr]:border-b-0">
+                <TableRow className="hover:bg-transparent">
+                  <TableHead>时间</TableHead>
+                  <TableHead>用户</TableHead>
+                  <TableHead>来源</TableHead>
+                  <TableHead>目标</TableHead>
+                  <TableHead>网络</TableHead>
+                  <TableHead className="hidden xl:table-cell">实际 IP</TableHead>
+                  <TableHead className="hidden lg:table-cell">线路</TableHead>
+                  <TableHead className="hidden md:table-cell">节点</TableHead>
+                  <TableHead>结果</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {entries.map((e) => {
+                  const o = outcomeOf(e.outcome)
+                  const u = userOf(e)
+                  return (
+                    <TableRow key={e.id}>
+                      <TableCell className="py-1.5 text-muted-foreground tabular-nums">
+                        <time dateTime={e.created_at} title={time(e.created_at, true)}>
+                          {time(e.created_at)}
+                        </time>
+                      </TableCell>
+                      <TableCell className="py-1.5">
+                        {username === u ? (
+                          <span title={e.username}>{u}</span>
+                        ) : (
+                          <button
+                            type="button"
+                            title={`只看 ${u} 的记录`}
+                            className="underline-offset-4 hover:underline focus-visible:underline focus-visible:outline-none"
+                            onClick={() => setUsername(u)}
+                          >
+                            {u}
+                          </button>
+                        )}
+                      </TableCell>
+                      <TableCell className="py-1.5 font-mono text-xs">{sourceOf(e)}</TableCell>
+                      <TableCell className="py-1.5 font-mono text-xs" title={e.destination}>
+                        <span className="block max-w-80 truncate">{e.destination || "—"}</span>
+                      </TableCell>
+                      <TableCell className="py-1.5 font-mono text-xs text-muted-foreground uppercase">{e.network || "—"}</TableCell>
+                      <TableCell className="hidden py-1.5 font-mono text-xs text-muted-foreground xl:table-cell">{e.remote_ip || "—"}</TableCell>
+                      <TableCell className="hidden py-1.5 lg:table-cell" title={[e.protocol, e.inbound_tag].filter(Boolean).join(" · ")}>
+                        <span className="block max-w-48 truncate">{lineLabel(e) || "—"}</span>
+                      </TableCell>
+                      <TableCell className="hidden py-1.5 md:table-cell">
+                        {nodeId === e.node_id ? (
+                          nodeLabel(e.node_id)
+                        ) : (
+                          <button
+                            type="button"
+                            title={`只看 ${nodeLabel(e.node_id)} 的记录`}
+                            className="underline-offset-4 hover:underline focus-visible:underline focus-visible:outline-none"
+                            onClick={() => setNodeId(e.node_id)}
+                          >
+                            {nodeLabel(e.node_id)}
+                          </button>
+                        )}
+                      </TableCell>
+                      <TableCell className="py-1.5">
+                        <StatusBadge tone={o.tone} title={o.hint}>
+                          {o.label}
+                        </StatusBadge>
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
+              </TableBody>
+            </Table>
+            <div className="flex flex-wrap items-center justify-center gap-3 border-t px-4 py-3 text-sm text-muted-foreground">
+              {hasMore ? (
+                <Button variant="outline" size="sm" onClick={loadMore} disabled={loadingMore}>
+                  {loadingMore ? <Spinner data-icon="inline-start" /> : null}
+                  加载更早的 {PAGE} 条
+                </Button>
+              ) : win ? (
+                <span>
+                  已显示 {time(win.since)} – {time(win.until)} 的全部记录
+                </span>
+              ) : null}
+            </div>
+          </div>
+        </TableFrame>
+      )}
+    </Page>
+  )
 }

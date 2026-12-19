@@ -4,32 +4,34 @@ import {
   createRootRoute,
   redirect,
   Navigate,
+  lazyRouteComponent,
 } from "@tanstack/react-router";
 import { isAuthenticated } from "./lib/auth";
+import { STATUS_FILTERS, type StatusFilter } from "./components/users/shared";
+
+// 页面按需加载：用户自助页、商店不用下载后台的图表和编辑器
+const DashboardPage = lazyRouteComponent(() => import("./routes/dashboard"));
+const UsersPage = lazyRouteComponent(() => import("./routes/users"));
+const NodesPage = lazyRouteComponent(() => import("./routes/nodes"));
+const NodeDetailPage = lazyRouteComponent(() => import("./routes/node-detail"));
+const InboundsPage = lazyRouteComponent(() => import("./routes/inbounds"));
+const SettingsPage = lazyRouteComponent(() => import("./routes/settings"));
+const ShopPage = lazyRouteComponent(() => import("./routes/shop"));
+const ShopSuccessPage = lazyRouteComponent(() => import("./routes/shop-success"));
+const UserPage = lazyRouteComponent(() => import("./routes/user"));
+const UserLoginPage = lazyRouteComponent(() => import("./routes/user-login"));
+const PlansPage = lazyRouteComponent(() => import("./routes/plans"));
+const AnnouncementsPage = lazyRouteComponent(() => import("./routes/announcements"));
+const TicketsPage = lazyRouteComponent(() => import("./routes/tickets"));
+const DomainsPage = lazyRouteComponent(() => import("./routes/domains"));
+const UserGroupsPage = lazyRouteComponent(() => import("./routes/user-groups"));
+const AuditPage = lazyRouteComponent(() => import("./routes/audit"));
+
+// 列表页的筛选放在网址里：刷新、后退、从仪表盘点进来都能保留
+const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
 import RootLayout from "./routes/root-layout";
 import LoginPage from "./routes/login";
 import SetupPage from "./routes/setup";
-import DashboardPage from "./routes/dashboard";
-import UsersPage from "./routes/users";
-import NodesPage from "./routes/nodes";
-import NodeDetailPage from "./routes/node-detail";
-import InboundsPage from "./routes/inbounds";
-import OutboundsPage from "./routes/outbounds";
-import SettingsPage from "./routes/settings";
-import RouteRulesPage from "./routes/routerules";
-import SNIProxyPage from "./routes/sniproxy";
-import ShopPage from "./routes/shop";
-import ShopSuccessPage from "./routes/shop-success";
-import UserPage from "./routes/user";
-import UserLoginPage from "./routes/user-login";
-import PlansPage from "./routes/plans";
-import StatPage from "./routes/stat";
-import AnnouncementsPage from "./routes/announcements";
-import TicketsPage from "./routes/tickets";
-import DomainsPage from "./routes/domains";
-import UserGroupsPage from "./routes/user-groups";
-import LatencyPage from "./routes/latency";
-import AuditPage from "./routes/audit";
 
 /* ── Auth guard ───────────────────────────────────────────────── */
 
@@ -124,6 +126,10 @@ const dashboardRoute = createRoute({
 const usersRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/panel/users",
+  validateSearch: (s: Record<string, unknown>): { status?: StatusFilter; q?: string } => {
+    const status = STATUS_FILTERS.find((f) => f.value === s.status && f.value !== "all")?.value;
+    return { ...(status ? { status } : {}), ...(str(s.q) ? { q: str(s.q) } : {}) };
+  },
   component: UsersPage,
   beforeLoad: requireAuth,
 });
@@ -145,21 +151,8 @@ const nodeDetailRoute = createRoute({
 const inboundsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/panel/inbounds",
+  validateSearch: (s: Record<string, unknown>): { node?: string } => (str(s.node) ? { node: str(s.node) } : {}),
   component: InboundsPage,
-  beforeLoad: requireAuth,
-});
-
-const outboundsRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/panel/outbounds",
-  component: OutboundsPage,
-  beforeLoad: requireAuth,
-});
-
-const routerulesRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/panel/routerules",
-  component: RouteRulesPage,
   beforeLoad: requireAuth,
 });
 
@@ -167,13 +160,6 @@ const settingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/panel/settings",
   component: SettingsPage,
-  beforeLoad: requireAuth,
-});
-
-const sniproxyRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/panel/sniproxy",
-  component: SNIProxyPage,
   beforeLoad: requireAuth,
 });
 
@@ -194,6 +180,7 @@ const announcementsRoute = createRoute({
 const ticketsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/panel/tickets",
+  validateSearch: (s: Record<string, unknown>): { id?: string } => (str(s.id) ? { id: str(s.id) } : {}),
   component: TicketsPage,
   beforeLoad: requireAuth,
 });
@@ -209,13 +196,6 @@ const userGroupsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/panel/user-groups",
   component: UserGroupsPage,
-  beforeLoad: requireAuth,
-});
-
-const latencyRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/panel/latency",
-  component: LatencyPage,
   beforeLoad: requireAuth,
 });
 
@@ -240,18 +220,6 @@ const shopSuccessRoute = createRoute({
   component: ShopSuccessPage,
 });
 
-const shopTestRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/shop-test",
-  component: () => <ShopPage basePath="/shop-test" />,
-});
-
-const shopTestSuccessRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/shop-test/success",
-  component: ShopSuccessPage,
-});
-
 const userRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/user/$token",
@@ -262,12 +230,6 @@ const userLoginRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/user",
   component: UserLoginPage,
-});
-
-const statRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: "/stat",
-  component: StatPage,
 });
 
 /* ── Route tree & router ──────────────────────────────────────── */
@@ -282,27 +244,32 @@ const routeTree = rootRoute.addChildren([
   nodesRoute,
   nodeDetailRoute,
   inboundsRoute,
-  outboundsRoute,
-  routerulesRoute,
   settingsRoute,
-  sniproxyRoute,
   plansRoute,
   announcementsRoute,
   ticketsRoute,
   domainsRoute,
   userGroupsRoute,
-  latencyRoute,
   auditRoute,
   shopRoute,
   shopSuccessRoute,
-  shopTestRoute,
-  shopTestSuccessRoute,
   userRoute,
   userLoginRoute,
-  statRoute,
 ]);
 
-export const router = createRouter({ routeTree });
+export const router = createRouter({
+  routeTree,
+  // 鼠标悬停在链接上就开始下载那个页面的代码，点进去时多半已经下载好
+  defaultPreload: "intent",
+  // 参数都是普通字符串，按原样读写。默认的解析会把纯数字的 ID 转成数字（超过 2^53 会丢精度），写回时还会加上 JSON 引号
+  parseSearch: (s) => Object.fromEntries(new URLSearchParams(s)),
+  stringifySearch: (o) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(o)) if (v !== undefined && v !== null && v !== "") p.set(k, String(v));
+    const s = p.toString();
+    return s ? `?${s}` : "";
+  },
+});
 
 /* ── Type registration ────────────────────────────────────────── */
 

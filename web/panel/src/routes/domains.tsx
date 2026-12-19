@@ -1,1234 +1,304 @@
-import { useEffect, useState, useCallback, type FormEvent } from "react";
+import * as React from "react"
+import { GlobeIcon, KeyRoundIcon, ListIcon, MoreHorizontalIcon, PlusIcon, RefreshCwIcon, Trash2Icon } from "lucide-react"
+import { toast } from "sonner"
+
+import { useConfirm } from "@/components/confirm"
+import { CertTokenCard } from "@/components/domains/cert-token"
+import { NodeDomainsPanel } from "@/components/domains/node-domains"
+import { RecordsSheet } from "@/components/domains/records-sheet"
+import { type CfDomain, type NodeDomain, type NodeLite, buildChecker, cfErrorText, errorText, useDialogState } from "@/components/domains/shared"
+import { AddDomainDialog, ReplaceTokenDialog } from "@/components/domains/zone-dialogs"
+import { LoadError } from "@/components/load-error"
+import { Page, PageHeader, TableFrame } from "@/components/page"
+import { Button } from "@/components/ui/button"
 import {
-  Card,
-  CardContent,
-  Table,
-  TableHeader,
-  TableBody,
-  TableRow,
-  TableHead,
-  TableCell,
-  Badge,
-  Button,
-  Input,
-  Label,
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogDescription,
-  DialogFooter,
-  DialogClose,
-  Select,
-  SelectTrigger,
-  SelectValue,
-  SelectContent,
-  SelectItem,
-  Switch,
-  Checkbox,
-  ConfirmDialog,
-  toast,
-} from "@/components/ui";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { cfApi, nodeDomainApi, api } from "@/lib/api";
-import { useAuthErrorHandler } from "@/hooks/useAuthErrorHandler";
-import type {
-  CFDomain,
-  CFZone,
-  CFDNSRecord,
-  CreateCFDNSRecordRequest,
-  NodeDomain,
-  Node,
-  NodesResponse,
-} from "@/lib/types";
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
+import { Skeleton } from "@/components/ui/skeleton"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { useAuthErrorHandler } from "@/hooks/useAuthErrorHandler"
+import { api } from "@/lib/api"
 
-// ── Icons ────────────────────────────────────────────────────────
+type Data = { zones: CfDomain[]; domains: NodeDomain[]; nodes: NodeLite[] }
+type Tab = "zones" | "nodes"
 
-function IconPlus({ className }: { className?: string }) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className}>
-      <line x1="12" y1="5" x2="12" y2="19" />
-      <line x1="5" y1="12" x2="19" y2="12" />
-    </svg>
-  );
-}
+export default function DomainsPage() {
+  const onAuthError = useAuthErrorHandler()
+  const confirm = useConfirm()
+  const [data, setData] = React.useState<Data | null>(null)
+  const [loadError, setLoadError] = React.useState<string | null>(null)
+  const [tab, setTab] = React.useState<Tab>("zones")
+  const [zoneFilter, setZoneFilter] = React.useState("all")
+  const [addOpen, setAddOpen] = React.useState(false)
+  const [addSession, setAddSession] = React.useState(0)
+  const records = useDialogState<CfDomain>()
+  const replace = useDialogState<CfDomain>()
 
-function IconTrash({ className }: { className?: string }) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className}>
-      <polyline points="3 6 5 6 21 6" />
-      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-    </svg>
-  );
-}
-
-function IconEdit({ className }: { className?: string }) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className}>
-      <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-      <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
-    </svg>
-  );
-}
-
-function IconChevronDown({ className }: { className?: string }) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className}>
-      <polyline points="6 9 12 15 18 9" />
-    </svg>
-  );
-}
-
-function IconChevronRight({ className }: { className?: string }) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className}>
-      <polyline points="9 18 15 12 9 6" />
-    </svg>
-  );
-}
-
-function IconLoader({ className }: { className?: string }) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className}>
-      <line x1="12" y1="2" x2="12" y2="6" />
-      <line x1="12" y1="18" x2="12" y2="22" />
-      <line x1="4.93" y1="4.93" x2="7.76" y2="7.76" />
-      <line x1="16.24" y1="16.24" x2="19.07" y2="19.07" />
-      <line x1="2" y1="12" x2="6" y2="12" />
-      <line x1="18" y1="12" x2="22" y2="12" />
-      <line x1="4.93" y1="19.07" x2="7.76" y2="16.24" />
-      <line x1="16.24" y1="7.76" x2="19.07" y2="4.93" />
-    </svg>
-  );
-}
-
-/** CF 代理云朵图标 */
-function IconCloud({ proxied, className }: { proxied: boolean; className?: string }) {
-  return (
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill={proxied ? "#f38020" : "none"} stroke={proxied ? "#f38020" : "currentColor"} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className={className}>
-      <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z" />
-    </svg>
-  );
-}
-
-// ── Constants ────────────────────────────────────────────────────
-
-const DNS_RECORD_TYPES = ["A", "AAAA", "CNAME"] as const;
-
-const ZONE_STATUS_VARIANT: Record<string, "default" | "secondary" | "outline"> = {
-  active: "default",
-  pending: "secondary",
-};
-
-// ── Skeleton ────────────────────────────────────────────────────
-
-function SkeletonCard() {
-  return (
-    <Card>
-      <CardContent className="p-6">
-        <div className="flex items-center gap-4">
-          <div className="h-5 w-40 animate-pulse rounded bg-[hsl(var(--muted))]" />
-          <div className="h-4 w-20 animate-pulse rounded bg-[hsl(var(--muted))]" />
-          <div className="ml-auto h-8 w-16 animate-pulse rounded bg-[hsl(var(--muted))]" />
-        </div>
-      </CardContent>
-    </Card>
-  );
-}
-
-// ── 添加域名 Dialog ─────────────────────────────────────────────
-
-function AddDomainDialog({
-  open,
-  onOpenChange,
-  onSuccess,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onSuccess: () => void;
-}) {
-  const handleAuthError = useAuthErrorHandler();
-  const [step, setStep] = useState<"token" | "select">("token");
-  const [cfToken, setCfToken] = useState("");
-  const [remark, setRemark] = useState("");
-  const [verifying, setVerifying] = useState(false);
-  const [zones, setZones] = useState<CFZone[]>([]);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  function reset() {
-    setStep("token");
-    setCfToken("");
-    setRemark("");
-    setVerifying(false);
-    setZones([]);
-    setSelected(new Set());
-    setSubmitting(false);
-    setError(null);
-  }
-
-  async function handleVerify(e: FormEvent) {
-    e.preventDefault();
-    if (!cfToken.trim()) return;
-    setVerifying(true);
-    setError(null);
+  const load = React.useCallback(async () => {
     try {
-      const res = await cfApi.verifyToken(cfToken.trim());
-      setZones(res.zones ?? []);
-      if ((res.zones ?? []).length === 0) {
-        setError("该 Token 下没有可用的域名");
-      } else {
-        setStep("select");
-      }
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      setError(err instanceof Error ? err.message : "验证失败");
-    } finally {
-      setVerifying(false);
+      const [z, d, n] = await Promise.all([
+        api.get<{ domains: CfDomain[] | null }>("/cf-domains"),
+        api.get<{ node_domains: NodeDomain[] | null }>("/node-domains"),
+        api.get<{ nodes: NodeLite[] | null }>("/nodes"),
+      ])
+      setData({ zones: z.domains ?? [], domains: d.node_domains ?? [], nodes: n.nodes ?? [] })
+      setLoadError(null)
+    } catch (e) {
+      if (!onAuthError(e)) setLoadError(errorText(e, "加载失败"))
     }
+  }, [onAuthError])
+
+  React.useEffect(() => {
+    load()
+  }, [load])
+
+  function openAdd() {
+    setAddSession((s) => s + 1)
+    setAddOpen(true)
   }
 
-  function toggleZone(zoneId: string) {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(zoneId)) {
-        next.delete(zoneId);
-      } else {
-        next.add(zoneId);
-      }
-      return next;
-    });
+  const counts = new Map<string, number>()
+  for (const d of data?.domains ?? []) counts.set(d.cf_domain_id, (counts.get(d.cf_domain_id) ?? 0) + 1)
+  const attention = React.useMemo(() => {
+    if (!data) return 0
+    const check = buildChecker(data.nodes, data.domains)
+    return data.domains.filter((d) => check(d).attention).length
+  }, [data])
+
+  function showNodeDomains(z: CfDomain) {
+    setZoneFilter(z.id)
+    setTab("nodes")
   }
 
-  async function handleSubmit() {
-    if (selected.size === 0) return;
-    setSubmitting(true);
-    setError(null);
-    try {
-      for (const zoneId of selected) {
-        const zone = zones.find((z) => z.id === zoneId);
-        if (!zone) continue;
-        await cfApi.createDomain({
-          cf_token: cfToken.trim(),
-          zone_id: zone.id,
-          zone_name: zone.name,
-          remark: remark.trim(),
-        });
-      }
-      toast.success(`成功添加 ${selected.size} 个域名`);
-      onOpenChange(false);
-      onSuccess();
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      setError(err instanceof Error ? err.message : "添加失败");
-    } finally {
-      setSubmitting(false);
-    }
+  function sync(scope: CfDomain[]) {
+    if (!scope.length) return
+    const one = scope.length === 1 ? scope[0] : null
+    confirm({
+      title: one ? `从 Cloudflare 同步「${one.zone_name}」的节点域名？` : `从 Cloudflare 同步全部 ${scope.length} 个域名的节点域名？`,
+      description: (
+        <>
+          <span className="block">只读取 Cloudflare 上的 A、AAAA、CNAME 记录，不会改动 Cloudflare。</span>
+          <span className="mt-2 block">新记录加进列表；Cloudflare 上已删掉的记录从列表移除。</span>
+          <span className="mt-2 block">解析到某个节点 IP 的记录自动分配给那个节点（会覆盖手动分配），对不上的保留原来的分配。</span>
+        </>
+      ),
+      confirmText: "开始同步",
+      onConfirm: async () => {
+        let total = 0
+        const failed: string[] = []
+        for (const z of scope) {
+          try {
+            total += (await api.post<{ synced: number }>("/node-domains/sync", { cf_domain_id: z.id })).synced
+          } catch (e) {
+            if (onAuthError(e)) return
+            failed.push(`${z.zone_name}：${cfErrorText(errorText(e, "同步失败"))}`)
+          }
+        }
+        await load()
+        // 全部失败时保持对话框打开，方便重试；部分失败只提示
+        if (failed.length === scope.length) throw new Error(failed.join("\n"))
+        if (failed.length) toast.error(failed.join("\n"))
+        toast.success(one ? `已同步「${one.zone_name}」，共 ${total} 个节点域名` : `已同步，共 ${total} 个节点域名`)
+      },
+    })
+  }
+
+  function remove(z: CfDomain) {
+    const n = counts.get(z.id) ?? 0
+    confirm({
+      title: `删除域名「${z.zone_name}」？`,
+      description: (
+        <>
+          <span className="block">只从面板移除，Cloudflare 上的解析记录不会删。之后：</span>
+          <span className="mt-2 block">· 不能再在面板里改它的解析记录；</span>
+          {n ? <span className="block">· 它的 {n} 个节点域名一起移除，入站选接入域名时不再出现（已经填好的入站地址不变）；</span> : null}
+          <span className="block">· 这个域名下的证书续期改用「证书验证令牌」，没设置或它管不到这个域名时续期会失败。</span>
+        </>
+      ),
+      confirmText: "删除域名",
+      destructive: true,
+      onConfirm: async () => {
+        await api.del(`/cf-domains/${z.id}`)
+        toast.success(`已删除「${z.zone_name}」`)
+        if (zoneFilter === z.id) setZoneFilter("all")
+        await load()
+      },
+    })
   }
 
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(v) => {
-        onOpenChange(v);
-        if (!v) reset();
-      }}
-    >
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>添加域名</DialogTitle>
-          <DialogDescription>
-            {step === "token"
-              ? "输入 Cloudflare API Token，验证后选择要管理的域名。"
-              : "选择要添加的域名，可多选。"}
-          </DialogDescription>
-        </DialogHeader>
+    <Page>
+      <PageHeader
+        title="域名"
+        description="管理 Cloudflare 上的域名解析，以及分配给各节点的接入域名。节点证书也用这里的令牌做 DNS 验证。"
+        actions={
+          <Button onClick={openAdd}>
+            <PlusIcon data-icon="inline-start" />
+            添加域名
+          </Button>
+        }
+      />
 
-        <div className="grid gap-4 py-4">
-          {error && (
-            <div className="rounded-lg border border-[hsl(var(--destructive))]/50 bg-[hsl(var(--destructive))]/10 px-4 py-2.5 text-sm text-[hsl(var(--destructive))]">
-              {error}
+      {loadError && data === null ? (
+        <LoadError message={loadError} onRetry={load} />
+      ) : data === null ? (
+        <div className="flex flex-col gap-4">
+          <Skeleton className="h-8 w-56" />
+          <TableFrame>
+            <div className="flex flex-col gap-3 p-4">
+              {Array.from({ length: 3 }, (_, i) => (
+                <Skeleton key={i} className="h-8 w-full" />
+              ))}
             </div>
-          )}
+          </TableFrame>
+        </div>
+      ) : (
+        <Tabs value={tab} onValueChange={(v) => setTab(v as Tab)} className="gap-4">
+          <TabsList>
+            <TabsTrigger value="zones">Cloudflare 域名 {data.zones.length}</TabsTrigger>
+            <TabsTrigger value="nodes">
+              节点域名 {data.domains.length}
+              {attention ? <span className="sr-only">，{attention} 个需处理</span> : null}
+              {attention ? <span aria-hidden className="size-1.5 rounded-full bg-warning" /> : null}
+            </TabsTrigger>
+          </TabsList>
 
-          {step === "token" && (
-            <form onSubmit={handleVerify} className="grid gap-4">
-              <div className="space-y-2">
-                <Label htmlFor="cf-token">CF API Token *</Label>
-                <Input
-                  id="cf-token"
-                  type="password"
-                  required
-                  value={cfToken}
-                  onChange={(e) => setCfToken(e.target.value)}
-                  placeholder="输入 Cloudflare API Token"
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="cf-remark">备注</Label>
-                <Input
-                  id="cf-remark"
-                  value={remark}
-                  onChange={(e) => setRemark(e.target.value)}
-                  placeholder="可选，如「主账号」"
-                />
-              </div>
-              <Button type="submit" disabled={verifying || !cfToken.trim()}>
-                {verifying && <IconLoader className="mr-2 h-4 w-4 animate-spin" />}
-                {verifying ? "验证中…" : "验证 Token"}
-              </Button>
-            </form>
-          )}
-
-          {step === "select" && (
-            <>
-              <ScrollArea className="max-h-72 rounded-md border border-[hsl(var(--border))]">
+          <TabsContent value="zones" className="flex flex-col gap-4">
+            {data.zones.length === 0 ? (
+              <Empty className="border">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    <GlobeIcon />
+                  </EmptyMedia>
+                  <EmptyTitle>还没有添加域名</EmptyTitle>
+                  <EmptyDescription>填入 Cloudflare API 令牌，选择要管理的域名。之后可以在这里改解析记录，节点证书也会用它做 DNS 验证。</EmptyDescription>
+                </EmptyHeader>
+                <EmptyContent>
+                  <Button onClick={openAdd}>
+                    <PlusIcon data-icon="inline-start" />
+                    添加域名
+                  </Button>
+                </EmptyContent>
+              </Empty>
+            ) : (
+              <TableFrame>
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead className="w-10 px-4" />
-                      <TableHead className="px-4">域名</TableHead>
-                      <TableHead className="px-4">状态</TableHead>
+                      <TableHead>域名</TableHead>
+                      <TableHead className="hidden md:table-cell">令牌</TableHead>
+                      <TableHead className="text-right">节点域名</TableHead>
+                      <TableHead className="w-12">
+                        <span className="sr-only">操作</span>
+                      </TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {zones.map((zone) => (
-                      <TableRow
-                        key={zone.id}
-                        className="cursor-pointer"
-                        onClick={() => toggleZone(zone.id)}
-                      >
-                        <TableCell className="px-4">
-                          <Checkbox
-                            checked={selected.has(zone.id)}
-                            onCheckedChange={() => toggleZone(zone.id)}
-                          />
+                    {data.zones.map((z) => (
+                      <TableRow key={z.id}>
+                        <TableCell className="max-w-72">
+                          <button
+                            type="button"
+                            className="block max-w-full truncate text-left font-medium underline-offset-4 hover:underline focus-visible:underline focus-visible:outline-none"
+                            title={`管理 ${z.zone_name} 的解析记录`}
+                            onClick={() => records.show(z)}
+                          >
+                            {z.zone_name}
+                          </button>
+                          {z.remark ? <div className="truncate text-sm text-muted-foreground">{z.remark}</div> : null}
                         </TableCell>
-                        <TableCell className="px-4 font-medium text-[hsl(var(--foreground))]">
-                          {zone.name}
+                        <TableCell className="hidden md:table-cell">
+                          <code className="font-mono text-sm text-muted-foreground" title="令牌只显示首尾 4 位">
+                            {z.cf_token}
+                          </code>
                         </TableCell>
-                        <TableCell className="px-4">
-                          <Badge variant={ZONE_STATUS_VARIANT[zone.status] ?? "outline"}>
-                            {zone.status}
-                          </Badge>
+                        <TableCell className="text-right tabular-nums">
+                          <button
+                            type="button"
+                            className="underline-offset-4 hover:underline"
+                            aria-label={`查看 ${z.zone_name} 的 ${counts.get(z.id) ?? 0} 个节点域名`}
+                            onClick={() => showNodeDomains(z)}
+                          >
+                            {counts.get(z.id) ?? 0} 个
+                          </button>
+                        </TableCell>
+                        <TableCell>
+                          <DropdownMenu>
+                            <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={`${z.zone_name} 的更多操作`} />}>
+                              <MoreHorizontalIcon />
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end" className="w-44">
+                              <DropdownMenuItem onClick={() => records.show(z)}>
+                                <ListIcon />
+                                管理解析记录
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => sync([z])}>
+                                <RefreshCwIcon />
+                                同步节点域名
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => replace.show(z)}>
+                                <KeyRoundIcon />
+                                更换令牌
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem variant="destructive" onClick={() => remove(z)}>
+                                <Trash2Icon />
+                                删除域名
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
                         </TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
                 </Table>
-              </ScrollArea>
-
-              <div className="space-y-2">
-                <Label htmlFor="cf-remark-2">备注</Label>
-                <Input
-                  id="cf-remark-2"
-                  value={remark}
-                  onChange={(e) => setRemark(e.target.value)}
-                  placeholder="可选"
-                />
-              </div>
-            </>
-          )}
-        </div>
-
-        <DialogFooter>
-          {step === "select" && (
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => {
-                setStep("token");
-                setSelected(new Set());
-              }}
-            >
-              上一步
-            </Button>
-          )}
-          <DialogClose asChild>
-            <Button type="button" variant="outline">
-              取消
-            </Button>
-          </DialogClose>
-          {step === "select" && (
-            <Button
-              type="button"
-              disabled={submitting || selected.size === 0}
-              onClick={handleSubmit}
-            >
-              {submitting ? "添加中…" : `添加 (${selected.size})`}
-            </Button>
-          )}
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-// ── DNS 记录编辑 Dialog ─────────────────────────────────────────
-
-interface RecordFormState {
-  type: string;
-  name: string;
-  content: string;
-  ttl: string;
-  proxied: boolean;
-}
-
-const EMPTY_RECORD_FORM: RecordFormState = {
-  type: "A",
-  name: "",
-  content: "",
-  ttl: "1",
-  proxied: false,
-};
-
-function RecordFormDialog({
-  open,
-  onOpenChange,
-  domainId,
-  zoneName,
-  editingRecord,
-  onSuccess,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  domainId: string;
-  zoneName: string;
-  editingRecord: CFDNSRecord | null;
-  onSuccess: () => void;
-}) {
-  const handleAuthError = useAuthErrorHandler();
-  const isEdit = editingRecord !== null;
-  const [form, setForm] = useState<RecordFormState>(EMPTY_RECORD_FORM);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  // 打开时初始化表单
-  useEffect(() => {
-    if (open && editingRecord) {
-      setForm({
-        type: editingRecord.type,
-        name: editingRecord.name,
-        content: editingRecord.content,
-        ttl: String(editingRecord.ttl),
-        proxied: editingRecord.proxied,
-      });
-    } else if (open) {
-      setForm(EMPTY_RECORD_FORM);
-    }
-    setError(null);
-  }, [open, editingRecord]);
-
-  function patchForm(patch: Partial<RecordFormState>) {
-    setForm((prev) => ({ ...prev, ...patch }));
-  }
-
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    setSubmitting(true);
-    setError(null);
-
-    const body: CreateCFDNSRecordRequest = {
-      type: form.type,
-      name: form.name.trim(),
-      content: form.content.trim(),
-      ttl: parseInt(form.ttl, 10) || 1,
-      proxied: form.proxied,
-    };
-
-    try {
-      if (isEdit && editingRecord) {
-        await cfApi.updateRecord(domainId, editingRecord.id, body);
-        toast.success("DNS 记录已更新");
-      } else {
-        await cfApi.createRecord(domainId, body);
-        toast.success("DNS 记录已添加");
-      }
-      onOpenChange(false);
-      onSuccess();
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      setError(err instanceof Error ? err.message : "操作失败");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
-        <form onSubmit={handleSubmit}>
-          <DialogHeader>
-            <DialogTitle>{isEdit ? "编辑 DNS 记录" : "添加 DNS 记录"}</DialogTitle>
-            <DialogDescription>
-              {zoneName}
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="grid gap-4 py-4">
-            {error && (
-              <div className="rounded-lg border border-[hsl(var(--destructive))]/50 bg-[hsl(var(--destructive))]/10 px-4 py-2.5 text-sm text-[hsl(var(--destructive))]">
-                {error}
-              </div>
+              </TableFrame>
             )}
+            <CertTokenCard />
+          </TabsContent>
 
-            <div className="space-y-2">
-              <Label htmlFor="rec-type">类型</Label>
-              <Select
-                value={form.type}
-                onValueChange={(v) => patchForm({ type: v })}
-              >
-                <SelectTrigger id="rec-type">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {DNS_RECORD_TYPES.map((t) => (
-                    <SelectItem key={t} value={t}>
-                      {t}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="rec-name">名称 *</Label>
-              <Input
-                id="rec-name"
-                required
-                value={form.name}
-                onChange={(e) => patchForm({ name: e.target.value })}
-                placeholder={`sub.${zoneName} 或 @ 表示根域名`}
-              />
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="rec-content">
-                {form.type === "CNAME" ? "目标 *" : "IP 地址 *"}
-              </Label>
-              <Input
-                id="rec-content"
-                required
-                value={form.content}
-                onChange={(e) => patchForm({ content: e.target.value })}
-                placeholder={
-                  form.type === "A"
-                    ? "1.2.3.4"
-                    : form.type === "AAAA"
-                      ? "2001:db8::1"
-                      : "target.example.com"
-                }
-              />
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="rec-ttl">TTL</Label>
-              <Select
-                value={form.ttl}
-                onValueChange={(v) => patchForm({ ttl: v })}
-              >
-                <SelectTrigger id="rec-ttl">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="1">Auto</SelectItem>
-                  <SelectItem value="60">1 分钟</SelectItem>
-                  <SelectItem value="300">5 分钟</SelectItem>
-                  <SelectItem value="600">10 分钟</SelectItem>
-                  <SelectItem value="3600">1 小时</SelectItem>
-                  <SelectItem value="86400">1 天</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="flex items-center gap-3">
-              <Switch
-                id="rec-proxied"
-                checked={form.proxied}
-                onCheckedChange={(checked) => patchForm({ proxied: !!checked })}
-              />
-              <Label htmlFor="rec-proxied" className="flex items-center gap-2">
-                <IconCloud proxied={form.proxied} className="h-5 w-5" />
-                Cloudflare 代理
-              </Label>
-            </div>
-          </div>
-
-          <DialogFooter>
-            <DialogClose asChild>
-              <Button type="button" variant="outline">
-                取消
-              </Button>
-            </DialogClose>
-            <Button type="submit" disabled={submitting}>
-              {submitting ? "保存中…" : "保存"}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-// ── DNS 记录面板 ────────────────────────────────────────────────
-
-function DnsRecordsPanel({ domain }: { domain: CFDomain }) {
-  const handleAuthError = useAuthErrorHandler();
-  const [records, setRecords] = useState<CFDNSRecord[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [filterType, setFilterType] = useState<string>("all");
-
-  // 编辑/添加 dialog
-  const [recordFormOpen, setRecordFormOpen] = useState(false);
-  const [editingRecord, setEditingRecord] = useState<CFDNSRecord | null>(null);
-
-  // 删除 confirm
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  const [deletingRecord, setDeletingRecord] = useState<CFDNSRecord | null>(null);
-  const [deleting, setDeleting] = useState(false);
-
-  const fetchRecords = useCallback(() => {
-    setLoading(true);
-    setError(null);
-    const typeParam = filterType === "all" ? undefined : filterType;
-    cfApi
-      .listRecords(domain.id, typeParam)
-      .then((res) => setRecords(res.records ?? []))
-      .catch((err) => {
-        if (handleAuthError(err)) return;
-        setError(err instanceof Error ? err.message : "加载失败");
-      })
-      .finally(() => setLoading(false));
-  }, [domain.id, filterType, handleAuthError]);
-
-  useEffect(() => {
-    fetchRecords();
-  }, [fetchRecords]);
-
-  async function handleDeleteRecord() {
-    if (!deletingRecord) return;
-    setDeleting(true);
-    try {
-      await cfApi.deleteRecord(domain.id, deletingRecord.id);
-      toast.success("DNS 记录已删除");
-      setDeleteOpen(false);
-      setDeletingRecord(null);
-      fetchRecords();
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      toast.error(err instanceof Error ? err.message : "删除失败");
-    } finally {
-      setDeleting(false);
-    }
-  }
-
-  function formatTTL(ttl: number): string {
-    if (ttl === 1) return "Auto";
-    if (ttl < 60) return `${ttl}s`;
-    if (ttl < 3600) return `${Math.floor(ttl / 60)}m`;
-    if (ttl < 86400) return `${Math.floor(ttl / 3600)}h`;
-    return `${Math.floor(ttl / 86400)}d`;
-  }
-
-  return (
-    <div className="space-y-4">
-      {/* 工具栏 */}
-      <div className="flex items-center gap-3">
-        <Select
-          value={filterType}
-          onValueChange={(v) => setFilterType(v)}
-        >
-          <SelectTrigger className="w-28">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">全部</SelectItem>
-            {DNS_RECORD_TYPES.map((t) => (
-              <SelectItem key={t} value={t}>
-                {t}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <Button
-          size="sm"
-          onClick={() => {
-            setEditingRecord(null);
-            setRecordFormOpen(true);
-          }}
-        >
-          <IconPlus className="mr-1 h-3.5 w-3.5" />
-          添加记录
-        </Button>
-      </div>
-
-      {/* 错误提示 */}
-      {error && (
-        <div className="rounded-lg border border-[hsl(var(--destructive))]/50 bg-[hsl(var(--destructive))]/10 px-4 py-2.5 text-sm text-[hsl(var(--destructive))]">
-          {error}
-          <Button variant="ghost" size="sm" className="ml-2" onClick={fetchRecords}>
-            重试
-          </Button>
-        </div>
+          <TabsContent value="nodes">
+            <NodeDomainsPanel
+              zones={data.zones}
+              domains={data.domains}
+              nodes={data.nodes}
+              zoneFilter={zoneFilter}
+              onZoneFilter={setZoneFilter}
+              onSync={sync}
+              onAddDomain={openAdd}
+              onOpenZone={records.show}
+              onReload={load}
+            />
+          </TabsContent>
+        </Tabs>
       )}
 
-      {/* 记录表格 */}
-      <div className="overflow-x-auto rounded-md border border-[hsl(var(--border))]">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead className="w-20 px-4">类型</TableHead>
-              <TableHead className="px-4">名称</TableHead>
-              <TableHead className="px-4">内容</TableHead>
-              <TableHead className="hidden w-20 px-4 sm:table-cell">TTL</TableHead>
-              <TableHead className="hidden w-16 px-4 sm:table-cell">代理</TableHead>
-              <TableHead className="w-24 px-4">操作</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {loading ? (
-              Array.from({ length: 3 }).map((_, i) => (
-                <TableRow key={i}>
-                  {Array.from({ length: 6 }).map((_, j) => (
-                    <TableCell key={j} className="px-4 py-3">
-                      <div className="h-4 w-full max-w-[80px] animate-pulse rounded bg-[hsl(var(--muted))]" />
-                    </TableCell>
-                  ))}
-                </TableRow>
-              ))
-            ) : records.length === 0 ? (
-              <TableRow>
-                <TableCell
-                  colSpan={6}
-                  className="h-24 text-center text-[hsl(var(--muted-foreground))]"
-                >
-                  暂无 DNS 记录
-                </TableCell>
-              </TableRow>
-            ) : (
-              records.map((rec) => (
-                <TableRow key={rec.id}>
-                  <TableCell className="px-4">
-                    <Badge variant="outline">{rec.type}</Badge>
-                  </TableCell>
-                  <TableCell className="px-4 font-mono text-sm text-[hsl(var(--foreground))]">
-                    {rec.name}
-                  </TableCell>
-                  <TableCell className="px-4 font-mono text-sm text-[hsl(var(--muted-foreground))]">
-                    {rec.content}
-                  </TableCell>
-                  <TableCell className="hidden px-4 text-sm text-[hsl(var(--muted-foreground))] sm:table-cell">
-                    {formatTTL(rec.ttl)}
-                  </TableCell>
-                  <TableCell className="hidden px-4 sm:table-cell">
-                    <IconCloud proxied={rec.proxied} className="h-5 w-5" />
-                  </TableCell>
-                  <TableCell className="px-4">
-                    <div className="flex gap-1">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => {
-                          setEditingRecord(rec);
-                          setRecordFormOpen(true);
-                        }}
-                      >
-                        <IconEdit className="h-3.5 w-3.5" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="text-[hsl(var(--destructive))] hover:text-[hsl(var(--destructive))]"
-                        onClick={() => {
-                          setDeletingRecord(rec);
-                          setDeleteOpen(true);
-                        }}
-                      >
-                        <IconTrash className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
-                  </TableCell>
-                </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-      </div>
-
-      {/* 编辑/添加记录 Dialog */}
-      <RecordFormDialog
-        open={recordFormOpen}
-        onOpenChange={setRecordFormOpen}
-        domainId={domain.id}
-        zoneName={domain.zone_name}
-        editingRecord={editingRecord}
-        onSuccess={fetchRecords}
+      <AddDomainDialog open={addOpen} session={addSession} existing={data?.zones ?? []} onOpenChange={setAddOpen} onDone={load} />
+      <ReplaceTokenDialog
+        domain={replace.value}
+        open={replace.open}
+        session={replace.key}
+        onOpenChange={(o) => !o && replace.close()}
+        onDone={load}
       />
-
-      {/* 删除记录确认 */}
-      <ConfirmDialog
-        open={deleteOpen}
-        onOpenChange={setDeleteOpen}
-        title="删除 DNS 记录"
-        description={
-          <>
-            确定要删除{" "}
-            <span className="font-semibold text-[hsl(var(--foreground))]">
-              {deletingRecord?.type} {deletingRecord?.name}
-            </span>{" "}
-            吗？此操作不可撤销。
-          </>
-        }
-        confirmLabel="删除"
-        variant="destructive"
-        loading={deleting}
-        onConfirm={handleDeleteRecord}
-      />
-    </div>
-  );
-}
-
-// ── 节点映射面板 ────────────────────────────────────────────────
-
-function NodeMappingPanel({ domain, nodes }: { domain: CFDomain; nodes: Node[] }) {
-  const handleAuthError = useAuthErrorHandler();
-  const [records, setRecords] = useState<NodeDomain[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [syncing, setSyncing] = useState(false);
-
-  const fetchRecords = useCallback(() => {
-    setLoading(true);
-    nodeDomainApi
-      .list(domain.id)
-      .then((res) => setRecords(res.node_domains ?? []))
-      .catch((err) => {
-        if (handleAuthError(err)) return;
-        toast.error(err instanceof Error ? err.message : "加载失败");
-      })
-      .finally(() => setLoading(false));
-  }, [domain.id, handleAuthError]);
-
-  useEffect(() => {
-    fetchRecords();
-  }, [fetchRecords]);
-
-  async function handleSync() {
-    setSyncing(true);
-    try {
-      const res = await nodeDomainApi.sync({ cf_domain_id: domain.id });
-      toast.success(`同步完成，共 ${res.synced} 条记录`);
-      fetchRecords();
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      toast.error(err instanceof Error ? err.message : "同步失败");
-    } finally {
-      setSyncing(false);
-    }
-  }
-
-  async function handleUpdateNode(id: string, nodeId: string) {
-    try {
-      const updated = await nodeDomainApi.updateNodeID(id, nodeId);
-      setRecords((prev) => prev.map((r) => (r.id === id ? updated : r)));
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      toast.error(err instanceof Error ? err.message : "更新失败");
-    }
-  }
-
-  async function handleDelete(id: string) {
-    try {
-      await nodeDomainApi.delete(id);
-      setRecords((prev) => prev.filter((r) => r.id !== id));
-      toast.success("已删除");
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      toast.error(err instanceof Error ? err.message : "删除失败");
-    }
-  }
-
-  const nodeMap = Object.fromEntries(nodes.map((n) => [n.id, n.name]));
-
-  return (
-    <div className="space-y-4">
-      {/* 工具栏 */}
-      <div className="flex items-center gap-3">
-        <Button size="sm" onClick={handleSync} disabled={syncing}>
-          {syncing ? (
-            <IconLoader className="mr-1 h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="mr-1 h-3.5 w-3.5">
-              <polyline points="23 4 23 10 17 10" />
-              <polyline points="1 20 1 14 7 14" />
-              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
-            </svg>
-          )}
-          从 CF 同步
-        </Button>
-        <span className="text-sm text-[hsl(var(--muted-foreground))]">
-          共 {records.length} 条，按 IP 自动匹配节点
-        </span>
-      </div>
-
-      {/* 记录表格 */}
-      <div className="overflow-x-auto rounded-md border border-[hsl(var(--border))]">
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead className="w-20 px-4">类型</TableHead>
-              <TableHead className="px-4">域名</TableHead>
-              <TableHead className="px-4">内容（IP/目标）</TableHead>
-              <TableHead className="hidden w-16 px-4 sm:table-cell">代理</TableHead>
-              <TableHead className="px-4">节点</TableHead>
-              <TableHead className="w-16 px-4">操作</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {loading ? (
-              Array.from({ length: 3 }).map((_, i) => (
-                <TableRow key={i}>
-                  {Array.from({ length: 6 }).map((_, j) => (
-                    <TableCell key={j} className="px-4 py-3">
-                      <div className="h-4 w-full max-w-[80px] animate-pulse rounded bg-[hsl(var(--muted))]" />
-                    </TableCell>
-                  ))}
-                </TableRow>
-              ))
-            ) : records.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="h-24 text-center text-[hsl(var(--muted-foreground))]">
-                  暂无记录，点击"从 CF 同步"导入
-                </TableCell>
-              </TableRow>
-            ) : (
-              records.map((rec) => (
-                <TableRow key={rec.id}>
-                  <TableCell className="px-4">
-                    <Badge variant="outline">{rec.record_type}</Badge>
-                  </TableCell>
-                  <TableCell className="px-4 font-mono text-sm text-[hsl(var(--foreground))]">
-                    {rec.fqdn}
-                  </TableCell>
-                  <TableCell className="px-4 font-mono text-sm text-[hsl(var(--muted-foreground))]">
-                    {rec.content}
-                  </TableCell>
-                  <TableCell className="hidden px-4 sm:table-cell">
-                    <IconCloud proxied={rec.proxied} className="h-5 w-5" />
-                  </TableCell>
-                  <TableCell className="px-4">
-                    <Select
-                      value={rec.node_id || "__unassigned__"}
-                      onValueChange={(v) => handleUpdateNode(rec.id, v === "__unassigned__" ? "" : v)}
-                    >
-                      <SelectTrigger className="h-7 w-40 text-sm">
-                        <SelectValue>
-                          {rec.node_id ? (nodeMap[rec.node_id] ?? rec.node_id) : (
-                            <span className="text-[hsl(var(--muted-foreground))]">未分配</span>
-                          )}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__unassigned__">
-                          <span className="text-[hsl(var(--muted-foreground))]">未分配</span>
-                        </SelectItem>
-                        {nodes.map((n) => (
-                          <SelectItem key={n.id} value={n.id}>
-                            {n.name}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </TableCell>
-                  <TableCell className="px-4">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="text-[hsl(var(--destructive))] hover:text-[hsl(var(--destructive))]"
-                      onClick={() => handleDelete(rec.id)}
-                    >
-                      <IconTrash className="h-3.5 w-3.5" />
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-      </div>
-    </div>
-  );
-}
-
-// ── 域名卡片 ────────────────────────────────────────────────────
-
-function DomainCard({
-  domain,
-  nodes,
-  onDelete,
-}: {
-  domain: CFDomain;
-  nodes: Node[];
-  onDelete: (domain: CFDomain) => void;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const [activeTab, setActiveTab] = useState<"dns" | "nodes">("dns");
-
-  return (
-    <Card>
-      <CardContent className="p-0">
-        {/* 域名信息行 */}
-        <div
-          className="flex cursor-pointer items-center gap-4 px-6 py-4 transition-colors hover:bg-[hsl(var(--accent))]/50"
-          onClick={() => setExpanded((prev) => !prev)}
-        >
-          {/* 展开箭头 */}
-          <div className="shrink-0">
-            {expanded ? (
-              <IconChevronDown className="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
-            ) : (
-              <IconChevronRight className="h-4 w-4 text-[hsl(var(--muted-foreground))]" />
-            )}
-          </div>
-
-          {/* 域名 */}
-          <span className="font-semibold text-[hsl(var(--foreground))]">
-            {domain.zone_name}
-          </span>
-
-          {/* 备注 */}
-          {domain.remark && (
-            <Badge variant="secondary" className="text-xs">
-              {domain.remark}
-            </Badge>
-          )}
-
-          {/* Token 脱敏 */}
-          <span className="font-mono text-xs text-[hsl(var(--muted-foreground))]">
-            {domain.cf_token}
-          </span>
-
-          {/* 操作 */}
-          <div className="ml-auto flex gap-2" onClick={(e) => e.stopPropagation()}>
-            <Button
-              variant="destructive"
-              size="sm"
-              onClick={() => onDelete(domain)}
-            >
-              <IconTrash className="mr-1 h-3.5 w-3.5" />
-              删除
-            </Button>
-          </div>
-        </div>
-
-        {/* 展开区域 */}
-        {expanded && (
-          <div className="border-t border-[hsl(var(--border))]">
-            {/* Tab 切换 */}
-            <div className="flex border-b border-[hsl(var(--border))] px-6">
-              <button
-                type="button"
-                className={`-mb-px border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
-                  activeTab === "dns"
-                    ? "border-[hsl(var(--primary))] text-[hsl(var(--primary))]"
-                    : "border-transparent text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
-                }`}
-                onClick={() => setActiveTab("dns")}
-              >
-                DNS 记录
-              </button>
-              <button
-                type="button"
-                className={`-mb-px border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
-                  activeTab === "nodes"
-                    ? "border-[hsl(var(--primary))] text-[hsl(var(--primary))]"
-                    : "border-transparent text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))]"
-                }`}
-                onClick={() => setActiveTab("nodes")}
-              >
-                节点映射
-              </button>
-            </div>
-
-            <div className="px-6 py-4">
-              {activeTab === "dns" ? (
-                <DnsRecordsPanel domain={domain} />
-              ) : (
-                <NodeMappingPanel domain={domain} nodes={nodes} />
-              )}
-            </div>
-          </div>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
-// ── 主页面 ──────────────────────────────────────────────────────
-
-export default function DomainsPage() {
-  const handleAuthError = useAuthErrorHandler();
-
-  // CF 域名状态
-  const [domains, setDomains] = useState<CFDomain[]>([]);
-  const [nodes, setNodes] = useState<Node[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  // CF Dialog 状态
-  const [addOpen, setAddOpen] = useState(false);
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  const [deletingDomain, setDeletingDomain] = useState<CFDomain | null>(null);
-  const [deleting, setDeleting] = useState(false);
-
-  const fetchDomains = useCallback(() => {
-    setLoading(true);
-    setError(null);
-    Promise.all([
-      cfApi.listDomains(),
-      api.get<NodesResponse>("/nodes"),
-    ])
-      .then(([domainsRes, nodesRes]) => {
-        setDomains(domainsRes.domains ?? []);
-        setNodes(nodesRes.nodes ?? []);
-      })
-      .catch((err) => {
-        if (handleAuthError(err)) return;
-        setError(err instanceof Error ? err.message : "加载失败");
-      })
-      .finally(() => {
-        setLoading(false);
-      });
-  }, [handleAuthError]);
-
-  useEffect(() => {
-    fetchDomains();
-  }, [fetchDomains]);
-
-  async function handleDelete() {
-    if (!deletingDomain) return;
-    setDeleting(true);
-    try {
-      await cfApi.deleteDomain(deletingDomain.id);
-      toast.success(`已删除域名 ${deletingDomain.zone_name}`);
-      setDeleteOpen(false);
-      setDeletingDomain(null);
-      fetchDomains();
-    } catch (err) {
-      if (handleAuthError(err)) return;
-      toast.error(err instanceof Error ? err.message : "删除失败");
-    } finally {
-      setDeleting(false);
-    }
-  }
-
-  // 加载失败全屏错误
-  if (error && !domains.length) {
-    return (
-      <div className="flex h-full items-center justify-center p-8">
-        <Card className="w-full max-w-md">
-          <CardContent className="pt-6 text-center">
-            <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-[hsl(var(--destructive))]/10 text-[hsl(var(--destructive))]">
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth={2}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                className="h-6 w-6"
-              >
-                <circle cx="12" cy="12" r="10" />
-                <line x1="12" y1="8" x2="12" y2="12" />
-                <line x1="12" y1="16" x2="12.01" y2="16" />
-              </svg>
-            </div>
-            <p className="mb-1 font-semibold text-[hsl(var(--foreground))]">
-              加载失败
-            </p>
-            <p className="mb-4 text-sm text-[hsl(var(--muted-foreground))]">
-              {error}
-            </p>
-            <Button variant="outline" onClick={fetchDomains}>
-              重试
-            </Button>
-          </CardContent>
-        </Card>
-      </div>
-    );
-  }
-
-  return (
-    <div className="p-4 sm:p-6 lg:p-8">
-      {/* 标题栏 */}
-      <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-2xl font-bold text-[hsl(var(--foreground))]">
-          域名管理
-        </h1>
-        <Button onClick={() => setAddOpen(true)}>
-          <IconPlus className="mr-1 h-4 w-4" />
-          添加域名
-        </Button>
-      </div>
-
-      {/* CF 域名列表 */}
-      <div className="space-y-4">
-        {loading ? (
-          Array.from({ length: 3 }).map((_, i) => <SkeletonCard key={i} />)
-        ) : domains.length === 0 ? (
-          <Card>
-            <CardContent className="flex h-40 items-center justify-center text-[hsl(var(--muted-foreground))]">
-              暂无域名，点击右上角添加
-            </CardContent>
-          </Card>
-        ) : (
-          domains.map((d) => (
-            <DomainCard
-              key={d.id}
-              domain={d}
-              nodes={nodes}
-              onDelete={(domain) => {
-                setDeletingDomain(domain);
-                setDeleteOpen(true);
-              }}
-            />
-          ))
-        )}
-      </div>
-
-      {/* 添加 CF 域名 Dialog */}
-      <AddDomainDialog
-        open={addOpen}
-        onOpenChange={setAddOpen}
-        onSuccess={fetchDomains}
-      />
-
-      {/* 删除 CF 域名确认 */}
-      <ConfirmDialog
-        open={deleteOpen}
-        onOpenChange={(open) => {
-          setDeleteOpen(open);
-          if (!open) setDeletingDomain(null);
+      <RecordsSheet
+        domain={records.value}
+        open={records.open}
+        session={records.key}
+        nodes={data?.nodes ?? []}
+        onOpenChange={(o) => !o && records.close()}
+        onChanged={load}
+        onReplaceToken={(z) => {
+          records.close()
+          replace.show(z)
         }}
-        title="删除域名"
-        description={
-          <>
-            确定要删除域名{" "}
-            <span className="font-semibold text-[hsl(var(--foreground))]">
-              {deletingDomain?.zone_name}
-            </span>{" "}
-            吗？删除后将无法管理该域名的 DNS 记录。
-          </>
-        }
-        confirmLabel="删除"
-        variant="destructive"
-        loading={deleting}
-        onConfirm={handleDelete}
       />
-
-    </div>
-  );
+    </Page>
+  )
 }

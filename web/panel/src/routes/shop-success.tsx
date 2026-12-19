@@ -1,329 +1,172 @@
-import { useState, useEffect } from "react";
-import { Card, CardContent, Button } from "@/components/ui";
-import { getTheme, toggleTheme, type Theme } from "@/lib/theme";
-import { copyText } from "@/lib/clipboard";
+import * as React from "react"
+import { CheckCircle2Icon } from "lucide-react"
 
-/* ── Types ────────────────────────────────────────────────────── */
+import { AuthShell } from "@/components/auth-shell"
+import { CopyButton } from "@/components/copy-button"
+import { Notice } from "@/components/portal/public-shell"
+import { RequestError, errorText, request } from "@/components/portal/request"
+import { Button } from "@/components/ui/button"
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
+import { Spinner } from "@/components/ui/spinner"
 
-interface OrderInfo {
-  email: string;
-  sub_url?: string;
-  portal_url?: string;
-}
+type OrderInfo = { status: "pending" | "paid" | "failed" | "expired"; sub_url?: string; portal_url?: string }
 
-/* ── Page ──────────────────────────────────────────────────────── */
+/** 付款后开通靠 Stripe 回调，可能比用户跳回来晚几秒：每 2 秒查一次，最多等 30 秒。 */
+const POLL_MS = 2_000
+const WAIT_MS = 30_000
 
-function ThemeToggle() {
-  const [theme, setTheme] = useState<Theme>(getTheme);
-  return (
-    <button
-      onClick={() => setTheme(toggleTheme())}
-      className="fixed right-4 top-4 z-50 rounded-md p-2 bg-[hsl(var(--card))] border border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] shadow-sm transition-colors"
-      title={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
-    >
-      {theme === "dark" ? (
-        <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364-6.364l-.707.707M6.343 17.657l-.707.707M17.657 17.657l-.707-.707M6.343 6.343l-.707-.707M12 8a4 4 0 100 8 4 4 0 000-8z" />
-        </svg>
-      ) : (
-        <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
-        </svg>
-      )}
-    </button>
-  );
-}
+type State =
+  | { kind: "checking" }
+  | { kind: "done"; info: OrderInfo }
+  | { kind: "waiting"; info: OrderInfo }
+  /** 结账页过期或创建失败，没有扣款 */
+  | { kind: "unpaid" }
+  /** 早就付过款：订阅链接只在付款后 15 分钟内给出 */
+  | { kind: "paidEarlier" }
+  | { kind: "timeout" }
+  | { kind: "error"; message: string; notFound: boolean }
 
 export default function ShopSuccessPage() {
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [orderInfo, setOrderInfo] = useState<OrderInfo | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [sessionId] = React.useState(() => new URLSearchParams(window.location.search).get("session_id") ?? "")
+  const [state, setState] = React.useState<State>({ kind: "checking" })
+  const [attempt, setAttempt] = React.useState(0)
 
-  const sessionId = new URLSearchParams(window.location.search).get(
-    "session_id",
-  );
+  React.useEffect(() => {
+    if (!sessionId) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const started = Date.now()
+    setState({ kind: "checking" })
 
-  useEffect(() => {
-    if (!sessionId) {
-      setLoading(false);
-      return;
-    }
-
-    let cancelled = false;
-    // webhook 可能晚于页面加载到达，轮询直到拿到 sub_url 或超时
-    const MAX_WAIT_MS = 30_000;
-    const POLL_INTERVAL_MS = 2_000;
-    const startedAt = Date.now();
-
-    async function fetchOrderInfo() {
+    async function poll() {
       try {
-        const res = await fetch(
-          `/v1/shop/order-info?session_id=${encodeURIComponent(sessionId!)}`,
-        );
-        if (!res.ok) {
-          const data = await res.json().catch(() => ({}));
-          throw new Error(data.error ?? `HTTP ${res.status}`);
-        }
-        const data: OrderInfo = await res.json();
-        if (cancelled) return;
-        setOrderInfo(data);
-        // 如果 sub_url 还没有（webhook 尚未处理），继续轮询
-        if (!data.sub_url && Date.now() - startedAt < MAX_WAIT_MS) {
-          setTimeout(fetchOrderInfo, POLL_INTERVAL_MS);
-          return;
-        }
-      } catch (err) {
-        if (!cancelled)
-          setError(err instanceof Error ? err.message : "加载订单信息失败");
-      } finally {
-        if (!cancelled) setLoading(false);
+        const info = await request<OrderInfo>(`/v1/shop/order-info?session_id=${encodeURIComponent(sessionId)}`)
+        if (cancelled) return
+        if (info.sub_url) return setState({ kind: "done", info })
+        if (info.status === "expired" || info.status === "failed") return setState({ kind: "unpaid" })
+        if (info.status === "paid") return setState({ kind: "paidEarlier" })
+        if (Date.now() - started >= WAIT_MS) return setState({ kind: "timeout" })
+        setState({ kind: "waiting", info })
+        timer = setTimeout(poll, POLL_MS)
+      } catch (e) {
+        if (cancelled) return
+        const notFound = e instanceof RequestError && e.status === 404
+        setState({ kind: "error", message: errorText(e, "查询订单失败"), notFound })
       }
     }
-
-    fetchOrderInfo();
+    poll()
     return () => {
-      cancelled = true;
-    };
-  }, [sessionId]);
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [sessionId, attempt])
 
-  function handleCopy() {
-    if (!orderInfo?.sub_url) return;
-    copyText(orderInfo.sub_url)
-      .then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      })
-      .catch(() => {
-        setError("复制失败，请手动选中链接复制");
-      });
-  }
-
-  function handleRetry() {
-    setError("");
-    setLoading(true);
-    fetch(`/v1/shop/order-info?session_id=${encodeURIComponent(sessionId!)}`)
-      .then(async (res) => {
-        if (!res.ok) {
-          const data = await res.json().catch(() => ({}));
-          throw new Error(data.error ?? `HTTP ${res.status}`);
-        }
-        return res.json();
-      })
-      .then((data: OrderInfo) => setOrderInfo(data))
-      .catch((err) =>
-        setError(err instanceof Error ? err.message : "加载订单信息失败"),
-      )
-      .finally(() => setLoading(false));
-  }
-
-  /* ── No session_id ──────────────────────────────────────────── */
+  const backToShop = (
+    <Button variant="outline" className="h-10 w-full" nativeButton={false} render={<a href="/shop" />}>
+      返回商店
+    </Button>
+  )
+  const retry = (
+    <Button className="h-10 w-full" onClick={() => setAttempt((n) => n + 1)}>
+      再查一次
+    </Button>
+  )
 
   if (!sessionId) {
     return (
-      <div className="flex h-screen overflow-y-auto items-center justify-center bg-[hsl(var(--background))] px-4">
-        <ThemeToggle />
-        <div className="w-full max-w-lg text-center">
-          <div className="mb-8 flex flex-col items-center gap-3">
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              viewBox="0 0 32 32"
-              className="h-12 w-12"
-            >
-              <rect width="32" height="32" rx="7" fill="#18181b" />
-              <polyline
-                points="4,16 9,16 12,9 16,23 20,12 23,16 28,16"
-                fill="none"
-                stroke="#fafafa"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </div>
-          <p className="mb-6 text-[hsl(var(--muted-foreground))]">
-            缺少支付会话信息，请从商店重新发起购买。
-          </p>
-          <a href="/shop">
-            <Button>返回商店</Button>
-          </a>
-        </div>
-      </div>
-    );
+      <AuthShell title="找不到付款信息" description="这个页面要从付款完成后的跳转进入。如果还没付款，请回商店下单。">
+        {backToShop}
+      </AuthShell>
+    )
   }
 
-  /* ── Loading ────────────────────────────────────────────────── */
-
-  if (loading) {
+  if (state.kind === "checking" || state.kind === "waiting") {
     return (
-      <div className="flex h-screen overflow-y-auto items-center justify-center bg-[hsl(var(--background))] px-4">
-        <ThemeToggle />
-        <div className="flex flex-col items-center gap-4">
-          <div className="h-8 w-8 animate-spin rounded-full border-4 border-[hsl(var(--muted))] border-t-[hsl(var(--primary))]" />
-          <p className="text-sm text-[hsl(var(--muted-foreground))]">
-            正在加载订单信息…
-          </p>
+      <AuthShell title={state.kind === "checking" ? "正在确认付款" : "付款成功，正在开通"} description="通常几秒钟就好，请不要关闭页面。">
+        <div className="flex justify-center py-4" role="status" aria-live="polite">
+          <Spinner className="size-6" />
+          <span className="sr-only">正在查询</span>
         </div>
-      </div>
-    );
+      </AuthShell>
+    )
   }
 
-  /* ── Error ──────────────────────────────────────────────────── */
-
-  if (error) {
+  if (state.kind === "timeout") {
     return (
-      <div className="flex h-screen overflow-y-auto items-center justify-center bg-[hsl(var(--background))] px-4">
-        <ThemeToggle />
-        <div className="w-full max-w-lg text-center">
-          <div className="mb-8 flex flex-col items-center gap-3">
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              viewBox="0 0 32 32"
-              className="h-12 w-12"
-            >
-              <rect width="32" height="32" rx="7" fill="#18181b" />
-              <polyline
-                points="4,16 9,16 12,9 16,23 20,12 23,16 28,16"
-                fill="none"
-                stroke="#fafafa"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </div>
-          <div className="mx-auto mb-6 max-w-md rounded-lg border border-[hsl(var(--destructive))]/50 bg-[hsl(var(--destructive))]/10 px-4 py-3 text-sm text-[hsl(var(--destructive))]">
-            {error}
-          </div>
-          <div className="flex items-center justify-center gap-3">
-            <Button variant="outline" onClick={handleRetry}>
-              重试
-            </Button>
-            <a href="/shop">
-              <Button variant="outline">返回商店</Button>
-            </a>
-          </div>
+      <AuthShell title="还没查到开通结果" description="付款结果可能会晚一点到。">
+        <div className="flex flex-col gap-3">
+          <p className="text-sm text-pretty text-muted-foreground">
+            稍等一两分钟再查一次。续费的话，可以直接打开原来的个人主页看到期时间有没有变。如果 15 分钟后还没有结果，请联系客服，并把这个页面的网址发给客服。
+          </p>
+          {retry}
+          {backToShop}
         </div>
-      </div>
-    );
+      </AuthShell>
+    )
   }
 
-  /* ── Success ────────────────────────────────────────────────── */
+  if (state.kind === "unpaid") {
+    return (
+      <AuthShell title="这笔订单没有付款" description="付款页已经过期，没有扣款。需要的话回商店重新下单。">
+        {backToShop}
+      </AuthShell>
+    )
+  }
+
+  if (state.kind === "paidEarlier") {
+    return (
+      <AuthShell title="这笔订单已经开通" description="为了安全，订阅链接只在付款后 15 分钟内显示在这里。">
+        <div className="flex flex-col gap-3">
+          <p className="text-sm text-pretty text-muted-foreground">
+            续费的话，原来的订阅链接继续用就行。新开的账户找不到订阅链接，请联系客服，并把这个页面的网址发给客服。
+          </p>
+          {backToShop}
+        </div>
+      </AuthShell>
+    )
+  }
+
+  if (state.kind === "error") {
+    return (
+      <AuthShell title={state.notFound ? "没有找到这笔订单" : "查询订单失败"} description={state.notFound ? "付款链接可能不完整，或者订单已经过期。" : state.message}>
+        <div className="flex flex-col gap-2">
+          {retry}
+          {backToShop}
+        </div>
+      </AuthShell>
+    )
+  }
+
+  const { info } = state
+  const subUrl = info.sub_url ?? ""
 
   return (
-    <div className="flex h-screen overflow-y-auto items-center justify-center bg-[hsl(var(--background))] px-4">
-      <ThemeToggle />
-      <div className="w-full max-w-lg">
-        {/* Header */}
-        <div className="mb-8 flex flex-col items-center gap-3">
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            viewBox="0 0 32 32"
-            className="h-12 w-12"
-          >
-            <rect width="32" height="32" rx="7" fill="#18181b" />
-            <polyline
-              points="4,16 9,16 12,9 16,23 20,12 23,16 28,16"
-              fill="none"
-              stroke="#fafafa"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-          <h1 className="text-2xl font-bold text-[hsl(var(--foreground))]">
-            支付成功！
-          </h1>
-          <p className="text-sm text-[hsl(var(--muted-foreground))]">
-            您的订阅已激活
-          </p>
+    <AuthShell title="付款成功" description="账户已开通，按下面两步开始使用。">
+      <div className="flex flex-col gap-5">
+        <div className="flex justify-center text-success" aria-hidden>
+          <CheckCircle2Icon className="size-10" />
         </div>
-
-        {/* Card */}
-        <Card>
-          <CardContent className="space-y-6 pt-6">
-            {/* Email */}
-            <div className="space-y-1.5">
-              <p className="text-sm font-medium text-[hsl(var(--muted-foreground))]">
-                账户邮箱
-              </p>
-              <p className="text-base font-medium text-[hsl(var(--foreground))]">
-                {orderInfo?.email}
-              </p>
-            </div>
-
-            {/* Subscription link */}
-            {orderInfo?.sub_url && (
-              <div className="space-y-2">
-                <p className="text-sm font-medium text-[hsl(var(--muted-foreground))]">
-                  订阅链接
-                </p>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    readOnly
-                    value={orderInfo.sub_url}
-                    className="flex-1 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--muted))] px-3 py-2 text-sm text-[hsl(var(--foreground))] outline-none"
-                  />
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="shrink-0"
-                    onClick={handleCopy}
-                  >
-                    {copied ? "已复制" : "复制"}
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {/* 等待 webhook 处理中 */}
-            {orderInfo && !orderInfo.sub_url && (
-              <div className="flex items-center gap-2 text-sm text-[hsl(var(--muted-foreground))]">
-                <div className="h-4 w-4 animate-spin rounded-full border-2 border-[hsl(var(--muted))] border-t-[hsl(var(--primary))]" />
-                正在激活订阅，请稍候…
-              </div>
-            )}
-
-            {/* Warning */}
-            {orderInfo?.sub_url && (
-              <div className="rounded-lg border border-[hsl(var(--border))] bg-[hsl(var(--muted))]/50 px-4 py-3">
-                <p className="mb-1 text-sm font-medium text-[hsl(var(--foreground))]">
-                  ⚠️ 重要提示
-                </p>
-                <p className="text-sm text-[hsl(var(--muted-foreground))]">
-                  请妥善保管以下两个链接，它们是您访问服务的唯一凭证：
-                </p>
-                <ul className="mt-1 space-y-0.5 text-sm text-[hsl(var(--muted-foreground))]">
-                  <li>• <span className="font-medium text-[hsl(var(--foreground))]">订阅链接</span>：导入代理客户端使用</li>
-                  {orderInfo?.portal_url && (
-                    <li>• <span className="font-medium text-[hsl(var(--foreground))]">个人主页</span>：{orderInfo.portal_url}</li>
-                  )}
-                </ul>
-                <p className="mt-2 text-sm text-[hsl(var(--muted-foreground))]">
-                  请勿将以上链接分享给他人。
-                </p>
-              </div>
-            )}
-
-            {/* Actions */}
-            <div className="flex flex-col gap-2">
-              {orderInfo?.portal_url && (
-                <a href={orderInfo.portal_url} className="block">
-                  <Button className="w-full">
-                    前往个人主页
-                  </Button>
-                </a>
-              )}
-              <a href="/shop" className="block">
-                <Button variant="outline" className="w-full">
-                  返回商店
-                </Button>
-              </a>
-            </div>
-          </CardContent>
-        </Card>
+        <Field>
+          <FieldLabel htmlFor="success-sub">1. 复制订阅链接，导入客户端</FieldLabel>
+          <Input id="success-sub" readOnly value={subUrl} className="font-mono text-xs md:text-xs" onFocus={(e) => e.currentTarget.select()} />
+          <CopyButton value={subUrl} variant="default" size="lg" className="h-11 w-full text-base">
+            复制订阅链接
+          </CopyButton>
+        </Field>
+        {info.portal_url ? (
+          <Field>
+            <FieldLabel>2. 收藏个人主页</FieldLabel>
+            <FieldDescription>在个人主页可以看用量、续费、联系客服。</FieldDescription>
+            <Button variant="outline" className="h-10 w-full" nativeButton={false} render={<a href={info.portal_url} />}>
+              打开个人主页
+            </Button>
+          </Field>
+        ) : null}
+        <Notice tone="warning" title="现在就保存好这两个链接">
+          它们相当于你的账户密码，不要发给别人。这个页面过一会儿就不再显示链接了。
+        </Notice>
       </div>
-    </div>
-  );
+    </AuthShell>
+  )
 }

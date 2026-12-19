@@ -1,151 +1,58 @@
-import { useState, type FormEvent } from "react";
-import { getTheme, toggleTheme, type Theme } from "@/lib/theme";
-import { api } from "../lib/api";
-import {
-  Card,
-  CardHeader,
-  CardTitle,
-  CardDescription,
-  CardContent,
-  CardFooter,
-  Label,
-  Input,
-  Button,
-} from "@/components/ui";
+import * as React from "react"
+
+import { AuthShell } from "@/components/auth-shell"
+import { Button } from "@/components/ui/button"
+import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
+import { Spinner } from "@/components/ui/spinner"
+import { api } from "@/lib/api"
 
 export default function SetupPage() {
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [theme, setTheme] = useState<Theme>(getTheme);
+  const [error, setError] = React.useState<string | null>(null)
+  const [loading, setLoading] = React.useState(false)
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    setError("");
-
-    if (password !== confirmPassword) {
-      setError("两次密码不一致");
-      return;
-    }
-    if (password.length < 6) {
-      setError("密码至少 6 位");
-      return;
-    }
-
-    setLoading(true);
+  async function submit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const f = new FormData(e.currentTarget)
+    const username = String(f.get("username")).trim()
+    const password = String(f.get("password"))
+    if (password.length < 8) return setError("密码至少 8 位")
+    if (password !== f.get("confirm")) return setError("两次输入的密码不一致")
+    setError(null)
+    setLoading(true)
     try {
-      await api.post("/auth/setup", { username, password });
-      window.location.replace("/panel/login");
+      await api.post("/auth/setup", { username, password })
+      window.location.replace("/panel/login")
     } catch (err) {
-      setError(err instanceof Error ? err.message : "初始化失败");
-    } finally {
-      setLoading(false);
+      setError(err instanceof Error ? err.message : "初始化失败")
+      setLoading(false)
     }
   }
 
   return (
-    <div className="flex h-screen overflow-y-auto items-center justify-center bg-[hsl(var(--background))] px-4">
-      <button
-        onClick={() => setTheme(toggleTheme())}
-        className="fixed right-4 top-4 z-50 rounded-md p-2 bg-[hsl(var(--card))] border border-[hsl(var(--border))] text-[hsl(var(--muted-foreground))] hover:text-[hsl(var(--foreground))] shadow-sm transition-colors"
-        title={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
-      >
-        {theme === "dark" ? (
-          <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364-6.364l-.707.707M6.343 17.657l-.707.707M17.657 17.657l-.707-.707M6.343 6.343l-.707-.707M12 8a4 4 0 100 8 4 4 0 000-8z" />
-          </svg>
-        ) : (
-          <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
-          </svg>
-        )}
-      </button>
-
-      <div className="w-full max-w-sm">
-        {/* Logo */}
-        <div className="mb-8 flex flex-col items-center gap-3">
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            viewBox="0 0 32 32"
-            className="h-12 w-12"
-          >
-            <rect width="32" height="32" rx="7" fill="#18181b" />
-            <polyline
-              points="4,16 9,16 12,9 16,23 20,12 23,16 28,16"
-              fill="none"
-              stroke="#fafafa"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-          <h1 className="text-2xl font-bold text-[hsl(var(--foreground))]">Pulse</h1>
-          <p className="text-sm text-[hsl(var(--muted-foreground))]">管理面板</p>
-        </div>
-
-        {/* Card */}
-        <Card>
-          <form onSubmit={handleSubmit}>
-            <CardHeader>
-              <CardTitle>初始化系统</CardTitle>
-              <CardDescription>创建第一个管理员账号</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-4">
-              {error && (
-                <div className="rounded-lg border border-[hsl(var(--destructive))]/50 bg-[hsl(var(--destructive))]/10 px-4 py-2.5 text-sm text-[hsl(var(--destructive))]">
-                  {error}
-                </div>
-              )}
-
-              <div className="space-y-2">
-                <Label htmlFor="username">用户名</Label>
-                <Input
-                  id="username"
-                  type="text"
-                  autoComplete="username"
-                  required
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="admin"
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label htmlFor="password">密码</Label>
-                <Input
-                  id="password"
-                  type="password"
-                  autoComplete="new-password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label htmlFor="confirm-password">确认密码</Label>
-                <Input
-                  id="confirm-password"
-                  type="password"
-                  autoComplete="new-password"
-                  required
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="••••••••"
-                />
-              </div>
-            </CardContent>
-            <CardFooter>
-              <Button type="submit" className="w-full" disabled={loading}>
-                {loading ? "初始化中…" : "创建管理员"}
-              </Button>
-            </CardFooter>
-          </form>
-        </Card>
-      </div>
-    </div>
-  );
+    <AuthShell title="创建管理员" description="第一次使用，先设置管理员账号。">
+      <form onSubmit={submit} aria-label="创建管理员">
+        <FieldGroup>
+          <Field>
+            <FieldLabel htmlFor="username">用户名</FieldLabel>
+            <Input id="username" name="username" required autoFocus autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor="password">密码</FieldLabel>
+            <Input id="password" name="password" type="password" required minLength={8} autoComplete="new-password" aria-describedby="password-hint" />
+            <FieldDescription id="password-hint">至少 8 位。</FieldDescription>
+          </Field>
+          <Field data-invalid={!!error || undefined}>
+            <FieldLabel htmlFor="confirm">再输一次密码</FieldLabel>
+            <Input id="confirm" name="confirm" type="password" required autoComplete="new-password" aria-invalid={!!error || undefined} aria-describedby={error ? "setup-error" : undefined} />
+            <div aria-live="polite">{error ? <FieldError id="setup-error">{error}</FieldError> : null}</div>
+          </Field>
+          <Button type="submit" className="w-full" disabled={loading}>
+            {loading ? <Spinner data-icon="inline-start" /> : null}
+            创建管理员
+          </Button>
+        </FieldGroup>
+      </form>
+    </AuthShell>
+  )
 }
