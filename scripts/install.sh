@@ -1,654 +1,239 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env bash
+# Pulse 安装脚本：从 GitHub Release 下载程序，装成 systemd 服务。
+#
+# 面板"添加节点"生成的命令就是调用它：
+#   bash <(curl -fsSL https://raw.githubusercontent.com/0xUnixIO/pulse/main/scripts/install.sh) node \
+#     --server=https://<面板地址> --node-id=<节点ID> --token=<注册令牌>
+set -euo pipefail
+
+REPO="${PULSE_REPO:-0xUnixIO/pulse}"
+# 放程序文件的目录 URL。不填就用 GitHub Release；测试或走镜像时可以指定。
+RELEASE_BASE="${PULSE_RELEASE_BASE:-}"
+
+BIN_DIR=/usr/local/bin
+ETC_DIR=/etc/pulse
+WORK_DIR=/var/lib/pulse
+UNIT_DIR=/etc/systemd/system
+TMP_DIR=""
+trap '[ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"' EXIT
 
 usage() {
   cat <<'EOF'
 用法:
-  install.sh server|node [version] [选项]
-
-选项（node 专用）:
-  --server <URL>      控制面板地址（由控制面板生成时自动填入）
-  --node-id <ID>      节点 ID（由控制面板生成时自动填入）
-  --token <TOKEN>     一次性 enroll token（由控制面板生成时自动填入）
-  --token-file <PATH> 从文件读取 token，'-' 表示 stdin（与 --token 二选一）
-  --insecure          enroll 时跳过控制面 TLS 校验（默认开启，首次 enroll 必需；
-                      TODO: 待实现 --server-fingerprint 后改为默认关闭）
+  install.sh node --server=<URL> --node-id=<ID> (--token=<TOKEN> | --token-file=<FILE|->) [--version=vX.Y.Z]
+      安装节点并向面板注册。已经注册过的机器不带参数运行就是升级（只换程序并重启）。
+  install.sh panel [--database-url=<postgres://...>] [--listen=:8080] [--version=vX.Y.Z]
+      安装或升级面板。首次安装要给一个现成的 PostgreSQL 地址。
+  install.sh uninstall node|panel [--purge]
+      停掉并删除服务和程序；--purge 连配置、证书和数据目录一起删（数据库不动）。
 
 环境变量:
-  PULSE_INSTALL_BIN     二进制安装目录，默认 /usr/local/bin
-  PULSE_INSTALL_ETC     配置安装目录，默认 /etc/pulse
-  PULSE_INSTALL_LIB     systemd 安装目录，默认 /etc/systemd/system
-  PULSE_INSTALL_INITD   OpenRC 安装目录，默认 /etc/init.d
-  PULSE_STATE_DIR       工作目录，默认 /var/lib/pulse
-  PULSE_SERVER_ADDR     server 监听地址，不指定则随机端口（格式 :端口）
-  PULSE_DATABASE_URL    PostgreSQL 连接串（postgres://user:pass@host:5432/db?sslmode=disable）
-  PULSE_DATA_DIR        工作目录（geoip、上传文件等），默认 /var/lib/pulse
-  PULSE_INSTALL_DRY_RUN 设为 1 时跳过下载、特权操作和 enroll 调用（仅用于本地 sanity check）
-
-示例:
-  # 安装控制面板（server）
-  bash <(curl -fsSL https://raw.githubusercontent.com/0xUnixIO/pulse/main/scripts/install.sh) server
-
-  # 重置密码
-  bash <(curl -fsSL https://raw.githubusercontent.com/0xUnixIO/pulse/main/scripts/install.sh) server --reset-password
-
-  # 安装节点（推荐：从控制面板"添加节点"页面复制生成的命令）
-  bash <(curl -fsSL https://raw.githubusercontent.com/0xUnixIO/pulse/main/scripts/install.sh) node \
-    --server https://<控制面板地址> \
-    --node-id <节点ID> \
-    --token <ENROLL_TOKEN>
-
-  # 从 stdin 传 token（避免命令行参数泄露到 shell history）
-  echo "$ENROLL_TOKEN" | bash <(curl -fsSL https://raw.githubusercontent.com/0xUnixIO/pulse/main/scripts/install.sh) node \
-    --server https://<控制面板地址> --node-id <节点ID> --token-file -
-
+  PULSE_RELEASE_BASE  放 pulse-node-<arch>-linux 等文件的目录 URL，默认 GitHub Release
+  PULSE_REPO          GitHub 仓库，默认 0xUnixIO/pulse
 EOF
 }
 
-tty_available() {
-  [ -r /dev/tty ] && [ -w /dev/tty ]
-}
+die() { echo "错误: $*" >&2; exit 1; }
+say() { echo "→ $*"; }
 
-random_password() {
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -base64 18 | tr -d '/+=' | head -c 24
-  else
-    tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24
-  fi
-}
-
-random_port() {
-  awk 'BEGIN{srand(); print int(rand()*55535)+10000}'
-}
-
-pg_is_ready() {
-  command -v pg_isready >/dev/null 2>&1 && pg_isready -q 2>/dev/null
-}
-
-pg_exec_sql_file() {
-  _f="$1"
-  chmod 0644 "$_f"
-  if [ "$(id -u)" -eq 0 ]; then
-    su postgres -s /bin/sh -c "psql -v ON_ERROR_STOP=0 -f '${_f}'" 2>/dev/null || true
-  else
-    sudo -u postgres psql -v ON_ERROR_STOP=0 -f "$_f" 2>/dev/null || true
-  fi
-}
-
-install_postgres_native() {
-  echo "正在安装 PostgreSQL ..."
-  if command -v apt-get >/dev/null 2>&1; then
-    run_as_root apt-get install -y postgresql
-  elif command -v yum >/dev/null 2>&1; then
-    run_as_root yum install -y postgresql-server postgresql
-    run_as_root postgresql-setup --initdb 2>/dev/null || \
-      run_as_root postgresql-setup initdb 2>/dev/null || true
-  elif command -v apk >/dev/null 2>&1; then
-    run_as_root apk add --no-cache postgresql postgresql-client
-    if id -u postgres >/dev/null 2>&1 && [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
-      run_as_root install -d -m 0700 -o postgres -g postgres /var/lib/postgresql/data
-      su postgres -s /bin/sh -c "initdb -D /var/lib/postgresql/data" 2>/dev/null || true
-    fi
-  else
-    echo "不支持的包管理器，请手动安装 PostgreSQL 后重新运行安装脚本" >&2
-    exit 1
-  fi
-  run_as_root systemctl start postgresql 2>/dev/null || \
-    run_as_root service postgresql start 2>/dev/null || \
-    run_as_root rc-service postgresql start 2>/dev/null || true
-  run_as_root systemctl enable postgresql 2>/dev/null || \
-    run_as_root rc-update add postgresql default 2>/dev/null || true
-  _wait=15
-  while [ "$_wait" -gt 0 ]; do
-    pg_is_ready && break
-    _wait=$((_wait - 1))
-    sleep 1
-  done
-}
-
-install_postgres_docker() {
-  _user="$1" _pass="$2" _db="$3"
-  need_cmd docker
-  echo "正在通过 Docker 启动 PostgreSQL ..."
-  docker run -d --name pulse-postgres --restart always \
-    -e POSTGRES_USER="$_user" \
-    -e POSTGRES_PASSWORD="$_pass" \
-    -e POSTGRES_DB="$_db" \
-    -p 127.0.0.1:5432:5432 \
-    postgres:16-alpine
-  _wait=30
-  while [ "$_wait" -gt 0 ]; do
-    docker exec pulse-postgres pg_isready -U "$_user" -q 2>/dev/null && break
-    _wait=$((_wait - 1))
-    sleep 1
-  done
-}
-
-create_postgres_db() {
-  _user="$1" _pass="$2" _db="$3"
-  echo "正在创建数据库 '${_db}' 和用户 '${_user}' ..."
-  _sql_tmp="$(mktemp)"
-  chmod 0644 "$_sql_tmp"
-  printf "CREATE USER %s WITH PASSWORD '%s';\nCREATE DATABASE %s OWNER %s;\n" \
-    "$_user" "$_pass" "$_db" "$_user" > "$_sql_tmp"
-  pg_exec_sql_file "$_sql_tmp"
-  rm -f "$_sql_tmp"
-}
-
-setup_database() {
-  _env_file="$1"
-
-  [ "${PULSE_INSTALL_DRY_RUN:-0}" = "1" ] && { echo "[dry-run] 跳过数据库配置" >&2; return 0; }
-
-  # 已通过环境变量传入
-  if [ "${PULSE_DATABASE_URL+x}" = "x" ]; then
-    set_env_file_value "$_env_file" "PULSE_DATABASE_URL" "$PULSE_DATABASE_URL"
-    return 0
-  fi
-
-  # 重装/升级场景：配置文件中已有连接串，跳过
-  _existing="$(grep '^PULSE_DATABASE_URL=' "$_env_file" 2>/dev/null | cut -d= -f2- | tr -d "'" | tr -d '"')"
-  [ -n "$_existing" ] && return 0
-
-  echo ""
-  _url=""
-  if tty_available; then
-    printf "PostgreSQL 连接串（留空自动安装）: " >/dev/tty
-    read -r _url </dev/tty
-  fi
-
-  if [ -n "$_url" ]; then
-    set_env_file_value "$_env_file" "PULSE_DATABASE_URL" "$_url"
-    return 0
-  fi
-
-  # 选择安装方式
-  _method="1"
-  if tty_available; then
-    printf "安装方式:\n  1) 原生安装（apt/yum/apk）\n  2) Docker\n选择 [1]: " >/dev/tty
-    read -r _method </dev/tty
-    _method="${_method:-1}"
-  fi
-
-  _db_user="pulse"
-  _db_pass="$(random_password)"
-  _db_name="pulse"
-
-  if [ "$_method" = "2" ]; then
-    install_postgres_docker "$_db_user" "$_db_pass" "$_db_name"
-  else
-    install_postgres_native
-    create_postgres_db "$_db_user" "$_db_pass" "$_db_name"
-  fi
-
-  set_env_file_value "$_env_file" "PULSE_DATABASE_URL" \
-    "postgres://${_db_user}:${_db_pass}@localhost:5432/${_db_name}?sslmode=disable"
-  echo "数据库配置完成。"
-}
-
-need_cmd() {
-  command -v "$1" >/dev/null 2>&1 || {
-    echo "缺少命令: $1" >&2
-    exit 1
-  }
-}
-
-run_as_root() {
-  if [ "${PULSE_INSTALL_DRY_RUN:-0}" = "1" ]; then
-    echo "[dry-run] run_as_root: $*" >&2
-    return 0
-  fi
-  if [ "$(id -u)" -eq 0 ]; then
-    "$@"
-    return
-  fi
-  if command -v sudo >/dev/null 2>&1; then
-    sudo "$@"
-    return
-  fi
-  echo "需要 root 权限运行: $*" >&2
-  exit 1
-}
-
-restart_service() {
-  _svc="$1"
-  run_as_root systemctl restart "$_svc"
-  echo "--- ${_svc} 最近日志 ---"
-  journalctl -u "$_svc" -n 15 --no-pager 2>/dev/null \
-    || run_as_root journalctl -u "$_svc" -n 15 --no-pager 2>/dev/null \
-    || true
-  echo "---"
-  if systemctl is-active --quiet "$_svc" 2>/dev/null; then
-    echo "服务运行正常"
-  else
-    echo "警告: 服务未正常启动，请查看上方日志" >&2
-    exit 1
-  fi
-}
-
-quote_env_value() {
-  printf "'%s'" "$(printf "%s" "$1" | sed "s/'/'\\\\''/g")"
-}
-
-set_env_file_value() {
-  file="$1"
-  key="$2"
-  value="$(quote_env_value "$3")"
-  tmp_file="$(mktemp)"
-
-  awk -v key="$key" -v value="$value" '
-    BEGIN { updated = 0 }
-    index($0, key "=") == 1 {
-      print key "=" value
-      updated = 1
-      next
-    }
-    { print }
-    END {
-      if (!updated) {
-        print key "=" value
-      }
-    }
-  ' "$file" > "$tmp_file"
-
-  run_as_root install -m 0644 "$tmp_file" "$file"
-  rm -f "$tmp_file"
-}
+need_root() { [ "$(id -u)" = 0 ] || die "请用 root 运行"; }
+need_cmd() { command -v "$1" >/dev/null 2>&1 || die "缺少命令 $1"; }
+need_systemd() { command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] || die "需要 systemd"; }
 
 arch() {
   case "$(uname -m)" in
-    x86_64|amd64) echo amd64 ;;
-    aarch64|arm64) echo arm64 ;;
-    *)
-      echo "不支持的架构: $(uname -m)" >&2
-      exit 1
-      ;;
+    x86_64 | amd64) echo x86_64 ;;
+    aarch64 | arm64) echo aarch64 ;;
+    *) die "不支持的架构 $(uname -m)（只有 x86_64 和 aarch64）" ;;
   esac
 }
 
-force=0
-component=""
-version="latest"
-server_url=""
-node_id=""
-token=""
-token_file=""
-insecure=1
-_next_is_server=0
-_next_is_node_id=0
-_next_is_token=0
-_next_is_token_file=0
-for _arg in "$@"; do
-  # 支持 --key=value 形式
-  case "$_arg" in
-    --server=*)     server_url="${_arg#*=}";    continue ;;
-    --node-id=*)    node_id="${_arg#*=}";       continue ;;
-    --token=*)      token="${_arg#*=}";         continue ;;
-    --token-file=*) token_file="${_arg#*=}";    continue ;;
-  esac
-  if [ "$_next_is_server" = "1" ]; then
-    server_url="$_arg"
-    _next_is_server=0
-    continue
-  fi
-  if [ "$_next_is_node_id" = "1" ]; then
-    node_id="$_arg"
-    _next_is_node_id=0
-    continue
-  fi
-  if [ "$_next_is_token" = "1" ]; then
-    token="$_arg"
-    _next_is_token=0
-    continue
-  fi
-  if [ "$_next_is_token_file" = "1" ]; then
-    token_file="$_arg"
-    _next_is_token_file=0
-    continue
-  fi
-  case "$_arg" in
-    --force|-f) force=1 ;;
-    -h|--help) usage; exit 0 ;;
-    --server) _next_is_server=1 ;;
-    --node-id) _next_is_node_id=1 ;;
-    --token) _next_is_token=1 ;;
-    --token-file) _next_is_token_file=1 ;;
-    --insecure) insecure=1 ;;
-    --no-insecure) insecure=0 ;;
-    server|node)
-      component="$_arg"
-      ;;
-    *)
-      if [ -n "$component" ]; then
-        version="$_arg"
-      else
-        echo "未知参数: $_arg" >&2
-        usage
-        exit 1
-      fi
-      ;;
-  esac
-done
-
-# Silence shellcheck SC2034: force is referenced indirectly when callers
-# adopt new flow but legacy --force semantics remain reserved.
-: "${force}"
-
-if [ -z "$component" ]; then
-  usage
-  exit 0
-fi
-
-need_cmd curl
-need_cmd tar
-need_cmd install
-
-repo="0xUnixIO/pulse"
-
-os="linux"
-cpu="$(arch)"
-case "$cpu" in
-  x86_64|amd64) cpu="amd64" ;;
-  aarch64|arm64) cpu="arm64" ;;
-  *) echo "不支持的 CPU 架构: $cpu" >&2; exit 1 ;;
-esac
-asset="pulse-${component}-${os}-${cpu}.tar.gz"
-
-# Non-token fallback URL (public repos)
-if [ "$version" = "latest" ]; then
-  download_url="https://github.com/${repo}/releases/latest/download/${asset}"
-else
-  download_url="https://github.com/${repo}/releases/download/${version}/${asset}"
-fi
-
-# 镜像支持：设置 PULSE_DOWNLOAD_MIRROR 可在前缀拼接镜像
-# 例如 PULSE_DOWNLOAD_MIRROR=https://ghfast.top/ 会拼成
-# https://ghfast.top/https://github.com/...
-if [ -n "${PULSE_DOWNLOAD_MIRROR:-}" ]; then
-  mirror="${PULSE_DOWNLOAD_MIRROR%/}/"
-  download_url="${mirror}${download_url}"
-fi
-
-bin_dir="${PULSE_INSTALL_BIN:-/usr/local/bin}"
-etc_dir="${PULSE_INSTALL_ETC:-/etc/pulse}"
-share_dir="${PULSE_INSTALL_SHARE:-/usr/local/share/pulse}"
-lib_dir="${PULSE_INSTALL_LIB:-/etc/systemd/system}"
-initd_dir="${PULSE_INSTALL_INITD:-/etc/init.d}"
-state_dir="${PULSE_STATE_DIR:-/var/lib/pulse}"
-
-# 检测 init 系统
-if command -v systemctl >/dev/null 2>&1 && systemctl --version >/dev/null 2>&1; then
-  init_system="systemd"
-elif command -v rc-service >/dev/null 2>&1; then
-  init_system="openrc"
-else
-  init_system="unknown"
-fi
-
-tmp_dir="$(mktemp -d)"
-trap 'rm -rf "$tmp_dir"' EXIT INT TERM
-
-package_dir="${tmp_dir}/pulse-${component}-${os}-${cpu}"
-
-if [ "${PULSE_INSTALL_DRY_RUN:-0}" = "1" ]; then
-  echo "[dry-run] 跳过下载: ${download_url}"
-  # Stage a fake package layout so downstream `install` calls have something to
-  # reference (run_as_root is a no-op under dry-run, so missing payloads are
-  # tolerated).
-  mkdir -p "${package_dir}/bin" \
-           "${package_dir}/etc/pulse" \
-           "${package_dir}/lib/systemd/system" \
-           "${package_dir}/etc/init.d"
-  : > "${package_dir}/bin/pulse-${component}"
-  : > "${package_dir}/etc/pulse/pulse-${component}.env.example"
-  : > "${package_dir}/lib/systemd/system/pulse-${component}.service"
-  : > "${package_dir}/etc/init.d/pulse-${component}"
-else
-  echo "下载 ${asset} ..."
-  if ! curl -fL --progress-bar --connect-timeout 30 "$download_url" -o "${tmp_dir}/${asset}"; then
-    echo "下载失败: ${download_url}" >&2
-    echo "如网络无法直连 GitHub，可设置 PULSE_DOWNLOAD_MIRROR 使用镜像，例如：" >&2
-    echo "  PULSE_DOWNLOAD_MIRROR=https://ghfast.top/ bash <(...) ..." >&2
-    exit 1
-  fi
-  echo "解压 ${asset} ..."
-  tar -xzf "${tmp_dir}/${asset}" -C "$tmp_dir"
-
-  if [ ! -d "$package_dir" ]; then
-    echo "安装包内容异常: ${package_dir} 不存在" >&2
-    exit 1
-  fi
-fi
-
-echo "安装二进制 ..."
-run_as_root mkdir -p "$bin_dir" "$etc_dir" "$state_dir"
-if [ "$init_system" = "systemd" ]; then
-  run_as_root mkdir -p "$lib_dir"
-elif [ "$init_system" = "openrc" ]; then
-  run_as_root mkdir -p "$initd_dir"
-fi
-run_as_root install -m 0755 "${package_dir}/bin/pulse-${component}" "${bin_dir}/pulse-${component}"
-
-if [ "$component" = "server" ]; then
-  env_target="${etc_dir}/pulse-server.env"
-  is_new_install=0
-  if [ ! -f "$env_target" ]; then
-    is_new_install=1
-    run_as_root install -m 0644 "${package_dir}/etc/pulse/pulse-server.env.example" "$env_target"
-  fi
-  if [ "$is_new_install" = "1" ]; then
-    if [ "${PULSE_SERVER_ADDR+x}" != "x" ]; then
-      PULSE_SERVER_ADDR=":$(random_port)"
-    fi
-  fi
-  if [ "${PULSE_SERVER_ADDR+x}" = "x" ]; then
-    set_env_file_value "$env_target" "PULSE_SERVER_ADDR" "$PULSE_SERVER_ADDR"
-  fi
-  if [ "${PULSE_DISCOURSE_URL+x}" = "x" ]; then
-    set_env_file_value "$env_target" "PULSE_DISCOURSE_URL" "$PULSE_DISCOURSE_URL"
-  fi
-  if [ "${PULSE_DISCOURSE_SSO_SECRET+x}" = "x" ]; then
-    set_env_file_value "$env_target" "PULSE_DISCOURSE_SSO_SECRET" "$PULSE_DISCOURSE_SSO_SECRET"
-  fi
-  if [ "${PULSE_DISCOURSE_ADMIN_USERS+x}" = "x" ]; then
-    set_env_file_value "$env_target" "PULSE_DISCOURSE_ADMIN_USERS" "$PULSE_DISCOURSE_ADMIN_USERS"
-  fi
-  setup_database "$env_target"
-  if [ "${PULSE_DATA_DIR+x}" = "x" ]; then
-    set_env_file_value "$env_target" "PULSE_DATA_DIR" "$PULSE_DATA_DIR"
-  fi
-  if [ "${PULSE_STRIPE_SECRET_KEY+x}" = "x" ]; then
-    set_env_file_value "$env_target" "PULSE_STRIPE_SECRET_KEY" "$PULSE_STRIPE_SECRET_KEY"
-  fi
-  if [ "${PULSE_STRIPE_WEBHOOK_SECRET+x}" = "x" ]; then
-    set_env_file_value "$env_target" "PULSE_STRIPE_WEBHOOK_SECRET" "$PULSE_STRIPE_WEBHOOK_SECRET"
-  fi
-  # 自动推断 PULSE_NODE_GRPC_URL：
-  # 优先使用环境变量；否则读取已有配置；若未配置或为 localhost，用公网 IP 自动填写。
-  if [ "${PULSE_NODE_GRPC_URL+x}" != "x" ]; then
-    # 环境变量未传入，读取配置文件中的现有值
-    _existing_grpc="$(grep '^PULSE_NODE_GRPC_URL=' "$env_target" 2>/dev/null | cut -d= -f2- | tr -d "'" | tr -d '"')"
-    # gRPC 与面板共用同一端口（单端口 TLS 模式），从 PULSE_SERVER_ADDR 取端口号。
-    # 优先从 env 文件读取（安装时已写入但未 source），再 fallback 到 shell 环境变量。
-    _srv_addr_file="$(grep '^PULSE_SERVER_ADDR=' "$env_target" 2>/dev/null | cut -d= -f2- | tr -d "'\"")"
-    _srv_addr="${_srv_addr_file:-${PULSE_SERVER_ADDR:-:8080}}"
-    _grpc_port="${_srv_addr##*:}"
-    _public_ip="$(ip -4 addr show scope global 2>/dev/null | awk '/inet/{gsub(/\/.*/, "", $2); print $2; exit}' \
-                || hostname -I 2>/dev/null | awk '{print $1}')"
-    if [ -n "$_public_ip" ]; then
-      _auto_grpc="https://${_public_ip}:${_grpc_port}"
-      # 未配置、localhost、或端口与当前配置不符（升级场景）时自动更新。
-      _existing_port="${_existing_grpc##*:}"
-      case "$_existing_grpc" in
-        *localhost*|*127.0.0.1*|"")
-          PULSE_NODE_GRPC_URL="$_auto_grpc" ;;
-        *)
-          [ "$_existing_port" != "$_grpc_port" ] && PULSE_NODE_GRPC_URL="$_auto_grpc" ;;
-      esac
-    fi
-  fi
-  if [ "${PULSE_NODE_GRPC_URL+x}" = "x" ]; then
-    set_env_file_value "$env_target" "PULSE_NODE_GRPC_URL" "$PULSE_NODE_GRPC_URL"
-  fi
-  if [ "$init_system" = "systemd" ]; then
-    run_as_root install -m 0644 "${package_dir}/lib/systemd/system/pulse-server.service" "${lib_dir}/pulse-server.service"
-    run_as_root systemctl daemon-reload
-    run_as_root systemctl enable pulse-server
-    echo "重启服务 pulse-server ..."
-    restart_service pulse-server
-  elif [ "$init_system" = "openrc" ]; then
-    run_as_root install -m 0755 "${package_dir}/etc/init.d/pulse-server" "${initd_dir}/pulse-server"
-    run_as_root rc-update add pulse-server default
-    run_as_root rc-service pulse-server restart
+# 下载 <程序>-<架构>-linux 并按同名 .sha256 校验，装到 $BIN_DIR。
+fetch_and_install() {
+  local bin=$1 version=$2 base asset tmp
+  asset="$bin-$(arch)-linux"
+  TMP_DIR=$(mktemp -d)
+  tmp=$TMP_DIR
+  if [ -n "$RELEASE_BASE" ]; then
+    base="${RELEASE_BASE%/}"
+  elif [ "$version" = latest ]; then
+    base="https://github.com/$REPO/releases/latest/download"
   else
-    echo "未检测到 systemd 或 OpenRC，请手动启动: ${bin_dir}/pulse-server"
+    base="https://github.com/$REPO/releases/download/$version"
   fi
-else
-  env_target="${etc_dir}/pulse-node.env"
-  if [ ! -f "$env_target" ]; then
-    run_as_root install -m 0644 "${package_dir}/etc/pulse/pulse-node.env.example" "$env_target"
-  fi
+  say "下载 $base/$asset"
+  curl -fsSL --connect-timeout 30 --retry 3 -o "$tmp/$asset" "$base/$asset" || die "下载 $asset 失败"
+  curl -fsSL --connect-timeout 30 --retry 3 -o "$tmp/$asset.sha256" "$base/$asset.sha256" || die "下载 $asset.sha256 失败"
+  (cd "$tmp" && sha256sum -c --quiet "$asset.sha256") || die "$asset 校验失败"
+  chmod 755 "$tmp/$asset"
+  "$tmp/$asset" version >/dev/null || die "$asset 在这台机器上跑不起来"
+  install -m 755 "$tmp/$asset" "$BIN_DIR/$bin.new"
+  mv -f "$BIN_DIR/$bin.new" "$BIN_DIR/$bin"
+  say "已安装 $BIN_DIR/$bin $("$BIN_DIR/$bin" version)"
+}
 
-  # 升级模式判定：当节点已经 enroll 过（env + 三件套证书齐全）且本次未提供
-  # --server/--node-id/--token 时，跳过 enroll，仅替换二进制并重启服务。
-  # 控制面板的"更新节点"按钮（DoUpdate）会以 `install.sh node`（无参数）方式
-  # 触发本路径。
-  upgrade_only=0
-  if [ -z "$server_url" ] && [ -z "$node_id" ] && [ -z "$token" ] && [ -z "$token_file" ]; then
-    if [ -f "$env_target" ] \
-       && [ -s "${etc_dir}/node_cert.pem" ] \
-       && [ -s "${etc_dir}/node_key.pem" ] \
-       && [ -s "${etc_dir}/node_ca.pem" ]; then
-      upgrade_only=1
-      echo "检测到已 enroll 的节点，进入升级模式：仅替换二进制并重启服务。"
+write_unit() {
+  local name=$1 desc=$2 envfile=$3
+  cat >"$UNIT_DIR/$name.service" <<EOF
+[Unit]
+Description=$desc
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=$envfile
+ExecStart=$BIN_DIR/$name
+WorkingDirectory=$WORK_DIR
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+User=root
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable "$name" >/dev/null 2>&1
+}
+
+# 读 --key=value / --key value / --flag
+declare -A ARGS=()
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --*=*) ARGS["${1%%=*}"]="${1#*=}" ;;
+      --purge | --help) ARGS["$1"]=1 ;;
+      --*) [ $# -ge 2 ] || die "$1 缺少值"; ARGS["$1"]="$2"; shift ;;
+      *) die "多余的参数 $1" ;;
+    esac
+    shift
+  done
+}
+arg() { echo "${ARGS[--$1]:-}"; }
+
+install_node() {
+  local env="$ETC_DIR/pulse-node.env" server node_id token token_file version
+  server=$(arg server); node_id=$(arg node-id); token=$(arg token); token_file=$(arg token-file)
+  version=$(arg version); version=${version:-latest}
+
+  if [ -z "$server$node_id$token$token_file" ]; then
+    grep -q '^PULSE_NODE_ID=' "$env" 2>/dev/null || die "这台机器还没注册：需要 --server、--node-id 和 --token（在面板“添加节点”里生成）"
+    say "已注册过，只升级程序"
+    fetch_and_install pulse-node "$version"
+    systemctl restart pulse-node
+    wait_node_connected
+    return
+  fi
+  [ -n "$server" ] && [ -n "$node_id" ] || die "需要 --server 和 --node-id"
+  [ -n "$token" ] || [ -n "$token_file" ] || die "需要 --token 或 --token-file"
+
+  fetch_and_install pulse-node "$version"
+  install -d -m 700 "$ETC_DIR"
+  install -d -m 755 "$WORK_DIR"
+  # 令牌走标准输入，不出现在进程列表里
+  if [ -n "$token" ]; then
+    printf '%s' "$token" | "$BIN_DIR/pulse-node" enroll --server="$server" --node-id="$node_id" --token-file=- --insecure --out="$ETC_DIR" --env-out="$env"
+  elif [ "$token_file" = - ]; then
+    "$BIN_DIR/pulse-node" enroll --server="$server" --node-id="$node_id" --token-file=- --insecure --out="$ETC_DIR" --env-out="$env"
+  else
+    "$BIN_DIR/pulse-node" enroll --server="$server" --node-id="$node_id" --token-file="$token_file" --insecure --out="$ETC_DIR" --env-out="$env"
+  fi
+  chmod 600 "$env"
+  write_unit pulse-node "Pulse Node" "$env"
+  systemctl restart pulse-node
+  wait_node_connected
+}
+
+wait_node_connected() {
+  local since=$(($(date +%s) - 2))
+  for _ in $(seq 30); do
+    if journalctl -u pulse-node --since "@$since" --no-pager -q 2>/dev/null | grep -q "已连上面板"; then
+      say "节点已连上面板。看日志：pulse-node log"
+      return
     fi
+    sleep 1
+  done
+  journalctl -u pulse-node --since "@$since" --no-pager -q | tail -20 >&2
+  die "30 秒内没连上面板，看上面的日志"
+}
+
+install_panel() {
+  local env="$ETC_DIR/pulse-panel.env" version db listen port
+  version=$(arg version); version=${version:-latest}
+  db=$(arg database-url); listen=$(arg listen); listen=${listen:-:8080}
+
+  if [ ! -f "$env" ]; then
+    [ -n "$db" ] || die "首次安装需要 --database-url=postgres://用户:密码@主机:端口/库名（PostgreSQL 14 以上）"
+    install -d -m 700 "$ETC_DIR"
+    install -d -m 755 "$WORK_DIR" "$WORK_DIR/data"
+    umask 077
+    cat >"$env" <<EOF
+PULSE_PANEL_ADDR=$listen
+PULSE_DATABASE_URL=$db
+PULSE_DATA_DIR=$WORK_DIR/data
+PULSE_NODE_CA_CERT_FILE=$WORK_DIR/node_ca_cert.pem
+PULSE_NODE_CA_KEY_FILE=$WORK_DIR/node_ca_key.pem
+EOF
+    say "已写入 $env"
+  elif [ -n "$db" ]; then
+    die "$env 已存在；要换数据库请直接改这个文件"
   fi
 
-  if [ "$upgrade_only" != "1" ]; then
-  # 校验新流程必需参数（--server/--node-id/--token 由控制面板生成的命令带入；
-  # 也允许通过 --token-file 从文件或 stdin 读取 token）
-  if [ -z "$server_url" ]; then
-    echo "缺少 --server <URL>，请从控制面板'添加节点'页面复制完整命令" >&2
-    exit 1
-  fi
-  if [ -z "$node_id" ]; then
-    echo "缺少 --node-id <ID>，请从控制面板'添加节点'页面复制完整命令" >&2
-    exit 1
-  fi
+  fetch_and_install pulse-panel "$version"
+  write_unit pulse-panel "Pulse Panel" "$env"
+  systemctl restart pulse-panel
+  port=$(grep '^PULSE_PANEL_ADDR=' "$env" | cut -d= -f2 | sed 's/.*://')
+  for _ in $(seq 30); do
+    # 有 HTTP 回应就算起来了（不看状态码：页面是否就绪和服务是否在听是两回事）
+    if [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/panel/")" != 000 ]; then
+      say "面板已启动：http://<本机地址>:$port/panel/ （首次打开时设置管理员）"
+      return
+    fi
+    sleep 1
+  done
+  journalctl -u pulse-panel --no-pager -q -n 20 >&2
+  die "面板 30 秒内没起来，看上面的日志"
+}
 
-  if [ -n "$token" ] && [ -n "$token_file" ]; then
-    echo "--token 与 --token-file 互斥" >&2
-    exit 1
-  fi
-  if [ -z "$token" ] && [ -z "$token_file" ]; then
-    echo "缺少 --token <ENROLL_TOKEN>（或 --token-file <PATH>）" >&2
-    exit 1
-  fi
-
-  # 把 token 收敛到一个临时文件，便于以 --token-file 形式喂给 pulse-node enroll，
-  # 避免 token 出现在 ps/审计日志里。
-  token_tmp="$(mktemp)"
-  chmod 0600 "$token_tmp"
-  if [ -n "$token_file" ]; then
-    if [ "$token_file" = "-" ]; then
-      cat > "$token_tmp"
+uninstall() {
+  local what=${1:-}
+  case "$what" in node | panel) ;; *) die "uninstall 后面跟 node 或 panel" ;; esac
+  local name="pulse-$what"
+  systemctl disable --now "$name" >/dev/null 2>&1 || true
+  rm -f "$UNIT_DIR/$name.service" "$BIN_DIR/$name"
+  systemctl daemon-reload
+  if [ "$(arg purge)" = 1 ]; then
+    if [ "$what" = node ]; then
+      rm -f "$ETC_DIR/pulse-node.env" "$ETC_DIR/node_cert.pem" "$ETC_DIR/node_key.pem" "$ETC_DIR/node_ca.pem" "$ETC_DIR/node-config.json"
     else
-      cat "$token_file" > "$token_tmp"
+      rm -rf "$ETC_DIR/pulse-panel.env" "$WORK_DIR/data" "$WORK_DIR/node_ca_cert.pem" "$WORK_DIR/node_ca_key.pem"
     fi
-  else
-    printf "%s" "$token" > "$token_tmp"
+    rmdir "$ETC_DIR" "$WORK_DIR" 2>/dev/null || true
   fi
-  if [ ! -s "$token_tmp" ]; then
-    rm -f "$token_tmp"
-    echo "token 内容为空" >&2
-    exit 1
-  fi
+  say "已卸载 $name"
+}
 
-  enroll_args="--server=$server_url --node-id=$node_id --token-file=$token_tmp --out=$etc_dir --env-out=$env_target"
-  if [ "$insecure" = "1" ]; then
-    # TODO: 待 pulse-node enroll 支持 --server-fingerprint 后，把默认改为 fingerprint pinning
-    enroll_args="$enroll_args --insecure"
-  fi
+main() {
+  local cmd=${1:-}
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    node | panel)
+      parse_args "$@"
+      [ "$(arg help)" = 1 ] && { usage; exit 0; }
+      need_root; need_systemd; need_cmd curl; need_cmd sha256sum
+      "install_$cmd"
+      ;;
+    uninstall)
+      local what=${1:-}
+      [ $# -gt 0 ] && shift
+      parse_args "$@"
+      need_root; need_systemd
+      uninstall "$what"
+      ;;
+    -h | --help | help | "") usage ;;
+    *) usage; exit 1 ;;
+  esac
+}
 
-  echo "执行 pulse-node enroll ..."
-  if [ "${PULSE_INSTALL_DRY_RUN:-0}" = "1" ]; then
-    echo "[dry-run] ${bin_dir}/pulse-node enroll $enroll_args" >&2
-  else
-    # shellcheck disable=SC2086
-    if ! run_as_root "${bin_dir}/pulse-node" enroll $enroll_args; then
-      rm -f "$token_tmp"
-      echo "pulse-node enroll 失败，安装终止" >&2
-      exit 1
-    fi
-    if [ ! -s "${etc_dir}/node_cert.pem" ] || [ ! -s "${etc_dir}/node_key.pem" ] || [ ! -s "${etc_dir}/node_ca.pem" ]; then
-      rm -f "$token_tmp"
-      echo "enroll 完成但缺少证书文件 (${etc_dir}/node_{cert,key,ca}.pem)" >&2
-      exit 1
-    fi
-  fi
-  rm -f "$token_tmp"
-
-  # 修正权限（enroll 自身已写 0644/0600/0644，这里再保险一遍）
-  if [ "${PULSE_INSTALL_DRY_RUN:-0}" != "1" ]; then
-    run_as_root chmod 0644 "${etc_dir}/node_cert.pem" "${etc_dir}/node_ca.pem"
-    run_as_root chmod 0600 "${etc_dir}/node_key.pem"
-    if id -u pulse >/dev/null 2>&1; then
-      run_as_root chown pulse:pulse "${etc_dir}/node_key.pem" 2>/dev/null || true
-    fi
-  fi
-
-  # PULSE_NODE_ID 由脚本写入（enroll 不知道这个值）
-  set_env_file_value "$env_target" "PULSE_NODE_ID" "$node_id"
-  fi  # end: if upgrade_only != 1
-
-  if [ "$init_system" = "systemd" ]; then
-    run_as_root install -m 0644 "${package_dir}/lib/systemd/system/pulse-node.service" "${lib_dir}/pulse-node.service"
-    run_as_root systemctl daemon-reload
-    run_as_root systemctl enable pulse-node
-    echo "重启服务 pulse-node ..."
-    restart_service pulse-node
-  elif [ "$init_system" = "openrc" ]; then
-    run_as_root install -m 0755 "${package_dir}/etc/init.d/pulse-node" "${initd_dir}/pulse-node"
-    run_as_root rc-update add pulse-node default
-    run_as_root rc-service pulse-node restart
-  else
-    echo "未检测到 systemd 或 OpenRC，请手动启动: ${bin_dir}/pulse-node"
-  fi
-
-fi
-
-_installed_version="$("${bin_dir}/pulse-${component}" --version 2>/dev/null || echo "$version")"
-echo ""
-echo "安装完成: pulse-${component} ${_installed_version}"
-echo "配置文件: ${env_target}"
-echo "工作目录: ${state_dir}"
-if [ "$component" = "server" ]; then
-  _addr="$(grep '^PULSE_SERVER_ADDR=' "$env_target" 2>/dev/null | cut -d= -f2- | tr -d "'" | tr -d '"')"
-  _port="${_addr#:}"
-  _ip="$(ip -4 addr show scope global 2>/dev/null | awk '/inet/{gsub(/\/.*/, "", $2); print $2; exit}' \
-        || hostname -I 2>/dev/null | awk '{print $1}' \
-        || echo "<your-ip>")"
-  _grpc_url="$(grep '^PULSE_NODE_GRPC_URL=' "$env_target" 2>/dev/null | cut -d= -f2- | tr -d "'" | tr -d '"')"
-  echo ""
-  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-  echo "  面板地址: http://${_ip}:${_port}"
-  if [ -n "$_grpc_url" ]; then
-    echo "  节点 gRPC: ${_grpc_url}"
-  else
-    echo ""
-    echo "  ⚠  PULSE_NODE_GRPC_URL 未配置，节点 enroll 后将使用 localhost。"
-    echo "     请编辑 ${env_target}，设置:"
-    echo "     PULSE_NODE_GRPC_URL=https://${_ip}:${_port}"
-    echo "     然后执行: pulse-server restart"
-  fi
-  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-else
-  _ip="$(ip -4 addr show scope global 2>/dev/null | awk '/inet/{gsub(/\/.*/, "", $2); print $2; exit}' \
-        || hostname -I 2>/dev/null | awk '{print $1}' \
-        || echo "<your-ip>")"
-  echo ""
-  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-  echo "  节点 ID:   ${node_id}"
-  echo "  节点出口:  ${_ip}"
-  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-fi
+main "$@"

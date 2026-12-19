@@ -1,0 +1,70 @@
+# Rust 工作区：节点、面板，以及以后的自研客户端。
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+pulse-api = { path = "crates/api" }
+tunnel-proto = { git = "https://github.com/0xUnixIO/tunnel-proto", tag = "v0.2.1" }
+pulse-core = { path = "crates/core" }
+tikv-jemallocator = { version = "0.8.0", features = ["background_threads"] }
+pulse-link = { path = "crates/link" }
+
+arc-swap = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "multipart", "macros"] }
+aws-lc-rs = "1"
+base64 = "0.22"
+bcrypt = "0.19"
+bytes = "1"
+flate2 = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
+hmac = "0.12"
+hickory-resolver = { version = "0.25", default-features = false, features = ["tokio", "system-config"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", "http1", "http2"] }
+if-addrs = "0.13"
+ipnet = { version = "2", features = ["serde"] }
+parking_lot = "0.12"
+libc = "0.2"
+rand = "0.9"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+rust-embed = "8"
+maxminddb = "0.34"
+mime_guess = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "stream", "form", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+shadowsocks = { version = "1.25", default-features = false, features = ["aead-cipher-2022"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "derive", "chrono", "json"] }
+socket2 = { version = "0.6", features = ["all"] }
+thiserror = "2"
+tar = "0.4"
+time = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["io-util", "sync", "time", "macros", "rt"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+tokio-util = "0.7"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["compression-gzip", "set-header"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+x509-parser = "0.18"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"

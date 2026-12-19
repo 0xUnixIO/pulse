@@ -1,4 +1,6 @@
 name: release
+# 推 v* 标签时：检查 → 编译静态的 Linux 程序（x86_64、aarch64）→ 发布到 GitHub Release。
+# 发布文件：pulse-node-<arch>-linux、pulse-panel-<arch>-linux，各带同名 .sha256；面板的“升级节点”按这个命名找文件。
 on:
   push:
     tags:
@@ -8,83 +10,114 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   frontend:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-
       - name: Build frontend
-        run: cd web/panel && bun install --frozen-lockfile && bun run build.ts
-
-      - name: Upload frontend dist
-        uses: actions/upload-artifact@v7
+        run: cd web/panel && bun install --frozen-lockfile && bun run typecheck && bun run build
+      - uses: actions/upload-artifact@v7
         with:
           name: frontend-dist
           path: web/panel/dist/
           retention-days: 1
 
-  build:
+  check:
     runs-on: ubuntu-latest
     needs: frontend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: pulse
+        ports:
+          - 55433:5432
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: frontend-dist
+          path: web/panel/dist/
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Version matches tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "pulse-node") | .version')"
+          if [ "$want" != "$have" ]; then echo "标签 $GITHUB_REF_NAME 与 Cargo.toml 的版本 $have 不一致"; exit 1; fi
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+        env:
+          PULSE_TEST_DATABASE_URL: postgres://postgres:pulse@127.0.0.1:55433/postgres
+
+  build:
+    needs: check
     strategy:
       fail-fast: false
       matrix:
-        component: [server, node]
-        arch: [amd64, arm64]
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v6
-
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-
-      - name: Download frontend dist
-        if: matrix.component == 'server'
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v7
         with:
           name: frontend-dist
           path: web/panel/dist/
-
-      - name: Build release package
-        run: |
-          version="${GITHUB_REF_NAME:-dev}"
-          make package-${{ matrix.component }} \
-            TARGET_OS=linux \
-            TARGET_ARCH=${{ matrix.arch }} \
-            VERSION=${version} \
-            SKIP_SPA=1
-
-      - name: Upload package
-        uses: actions/upload-artifact@v7
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          name: pulse-${{ matrix.component }}-linux-${{ matrix.arch }}
-          path: dist/release/pulse-${{ matrix.component }}-linux-${{ matrix.arch }}.tar.gz
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl-${{ matrix.arch }}
+      - run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+      - name: Build
+        # jemalloc 编译时定死内存页大小：ARM 按 64 KB 编，4 KB 和 64 KB 页的内核都能跑；x86 只有 4 KB。
+        env:
+          JEMALLOC_SYS_WITH_LG_PAGE: ${{ matrix.arch == 'aarch64' && '16' || '12' }}
+        run: cargo build --release --locked --target ${{ matrix.arch }}-unknown-linux-musl -p pulse-node -p pulse-panel
+      - name: Package
+        run: |
+          mkdir -p out
+          for bin in pulse-node pulse-panel; do
+            name="$bin-${{ matrix.arch }}-linux"
+            cp "target/${{ matrix.arch }}-unknown-linux-musl/release/$bin" "out/$name"
+            # 能在这台机器上跑起来，且报出的版本对
+            "./out/$name" version
+            (cd out && sha256sum "$name" > "$name.sha256")
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-${{ matrix.arch }}
+          path: out/
           retention-days: 1
 
   release:
-    runs-on: ubuntu-latest
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-
-      - name: Download all packages
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v7
         with:
-          pattern: pulse-*
-          path: dist/release/
+          pattern: bin-*
+          path: out/
           merge-multiple: true
-
-      - name: Generate checksums
-        run: cd dist/release && sha256sum *.tar.gz > checksums.txt
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
+      - run: cd out && cat *.sha256 > checksums.txt && cat checksums.txt
+      - uses: softprops/action-gh-release@v3
         with:
-          files: |
-            dist/release/*.tar.gz
-            dist/release/checksums.txt
+          files: out/*

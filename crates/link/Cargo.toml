@@ -1,0 +1,23 @@
+[package]
+name = "pulse-link"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "面板与节点之间长连接的底层：双向 TLS 与消息帧读写，两端共用"
+
+[dependencies]
+pulse-api.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

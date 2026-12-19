@@ -1,0 +1,15 @@
+[package]
+name = "pulse-api"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "面板与节点共用的数据定义：节点配置、上报内容、长连接消息"
+
+[dependencies]
+ipnet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

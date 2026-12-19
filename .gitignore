@@ -1,17 +1,12 @@
 .DS_Store
-bin/
 dist/
-coverage.out
-pulse
-pulse.db
-cache.db
-*.pem
-singbox_last.json
 dev-data/
-Marzban/
-Marzban-node/
-.gocache/
-pulse-server
-pulse-node
+*.pem
+!crates/link/tests/fixtures/**/*.pem
+*.env
+!*.env.example
 .claude/
 CLAUDE.md
+
+# Rust
+/target/

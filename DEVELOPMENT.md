@@ -1,54 +1,69 @@
 # 开发指南
 
-**依赖**：Go 1.23+、Bun、PostgreSQL
+**依赖**：Rust（stable）、Bun、Docker（跑测试用的 PostgreSQL）
+
+## 目录
+
+| 位置 | 内容 |
+|---|---|
+| [tunnel-proto](https://github.com/0xUnixIO/tunnel-proto)（独立仓库） | AnyTLS、Shadowsocks 2022、UoT 协议 SDK，节点与客户端共用 |
+| `crates/core` | 节点的代理内核：入口、账号、计量、中转 |
+| `crates/node` | `pulse-node` 程序：注册、连面板、指标 |
+| `crates/link` | 面板和节点之间的消息格式与 mTLS |
+| `crates/api` | 面板下发给节点的配置结构 |
+| `crates/panel` | `pulse-panel` 程序：HTTP 接口、记账、证书、后台任务；数据库迁移在 `crates/panel/migrations` |
+| `web/panel` | 管理后台和用户页（React），编译后嵌进 `pulse-panel` |
+
+## 本地运行
 
 ```bash
-# 启动 server（:8080 HTTP + :8082 gRPC node hub）+ React SPA dev server（:3000）
-make dev
+# 测试用数据库
+docker run -d --name pulse-dev-pg -e POSTGRES_PASSWORD=pulse -p 55433:5432 postgres:17
 
-# 停止所有开发进程
-make stop
+# 先编译一次前端（pulse-panel 编译时把 web/panel/dist 嵌进去）
+(cd web/panel && bun install && bun run build)
 
-# 运行测试
-make test
+# 面板：:8080，首次打开 http://localhost:8080/panel/ 设置管理员
+PULSE_PANEL_ADDR=:8080 \
+PULSE_DATABASE_URL=postgres://postgres:pulse@127.0.0.1:55433/postgres \
+PULSE_DATA_DIR=./dev-data cargo run -p pulse-panel
 
-# nodehub gRPC 并发压测（1000 节点 bufconn）
-make loadtest
-
-# 编译所有二进制（同时构建并嵌入前端）
-make build
+# 前端热更新（另开一个终端）：http://localhost:3000，接口代理到 :8080
+(cd web/panel && bun run dev)
 ```
-
-默认地址：`http://localhost:3000`（面板，Vite dev 代理 API 到 :8080），账号 `admin` / 密码 `admin123`。
-
-> `make dev` 使用硬编码的开发凭据，不要用于生产环境。
-> 控制面会自动在 `dev-data/server/` 下生成 NodeCA（`node_ca_cert.pem` / `node_ca_key.pem`）。
 
 ## 本地注册一个节点
 
-`make dev` 不启动 `pulse-node`。本地需要节点时分两步：
-
 ```bash
-# 1) 面板「节点 → 添加节点」生成 enroll token，得到 <ID> 与 <TOKEN>
-
-# 2) enroll：写出证书 + env 文件（./dev-data/node/pulse-node.env）
-./dist/pulse-node enroll \
-  --server=http://localhost:8080 \
+# 1) 面板「节点 → 添加节点」，得到 <ID> 和 <TOKEN>
+# 2) 注册：写出证书和 env 文件
+cargo run -p pulse-node -- enroll --server=http://localhost:8080 \
   --node-id=<ID> --token=<TOKEN> --insecure \
-  --out=./dev-data/node \
-  --env-out=./dev-data/node/pulse-node.env
-
-# 3) 加载 env 启动 node
-set -a; source ./dev-data/node/pulse-node.env; set +a
-PULSE_NODE_ID=<ID> ./dist/pulse-node
+  --out=./dev-data/node --env-out=./dev-data/node/pulse-node.env
+# 3) 启动
+set -a; . ./dev-data/node/pulse-node.env; set +a
+cargo run -p pulse-node
 ```
 
-节点启动后会主动连 `localhost:8082` 建立 gRPC 长连接；进程本身不监听任何端口。
+实测流量要读 Linux 内核的每连接计数（TCP_INFO）。在 macOS 上节点能连面板、收配置、转发流量，但 TCP 部分的实测值记为 0。
 
-## 发布新版本
-
-交互式选择 patch / minor / major，先运行测试，通过后自动打 tag 并推送，触发 GitHub Actions 构建：
+## 测试和检查
 
 ```bash
-make release
+PULSE_TEST_DATABASE_URL=postgres://postgres:pulse@127.0.0.1:55433/postgres \
+  cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+(cd web/panel && bunx tsc --noEmit -p .)
 ```
+
+每个面板测试建一个临时库，结束时删掉。
+
+## 发布
+
+`Cargo.toml` 里的 `workspace.package.version` 改成新版本，提交后打同名标签：
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+GitHub Actions 会跑测试，编出 x86_64 和 aarch64 的静态程序（`pulse-node-<arch>-linux`、`pulse-panel-<arch>-linux` 及 `.sha256`），发到 Release。安装脚本从这里下载。

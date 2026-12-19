@@ -1,0 +1,40 @@
+[package]
+name = "pulse-node"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+description = "节点程序：数据面加上与面板的长连接、配置持久化、日志、运维命令"
+
+[[bin]]
+name = "pulse-node"
+path = "src/main.rs"
+
+[dependencies]
+tikv-jemallocator.workspace = true
+pulse-api.workspace = true
+pulse-core.workspace = true
+pulse-link.workspace = true
+arc-swap.workspace = true
+bytes.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+x509-parser.workspace = true
+
+[lints]
+workspace = true
