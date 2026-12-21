@@ -856,9 +856,11 @@ async fn tsubasa_key_change_replaces_listener() {
     let first = tsubasa_connect(port, "key-one").await.unwrap();
     assert_eq!(tsubasa_echo(&first, echo, b"hi", T).await.as_deref(), Some(&b"hi"[..]));
 
-    // 只改用户：监听不换，已有会话不断
+    // 只改用户：监听不换，已有会话不断，且新加用户 bob 可用独立密码接入
     env.core.apply(&tsubasa_config(2, port, "key-one", &["alice", "bob"])).unwrap();
     assert_eq!(tsubasa_echo(&first, echo, b"same key", T).await.as_deref(), Some(&b"same key"[..]));
+    let bob = tsubasa_connect(port, "pw-bob").await.unwrap();
+    assert_eq!(tsubasa_echo(&bob, echo, b"bob-msg", T).await.as_deref(), Some(&b"bob-msg"[..]));
 
     // 换密钥：旧会话立即作废，旧密钥握不上手，新密钥可用
     env.core.apply(&tsubasa_config(3, port, "key-two", &["alice", "bob"])).unwrap();

@@ -221,7 +221,7 @@ impl Core {
         let mut inbounds: HashMap<Arc<str>, Inbound> = HashMap::new();
         for (tag, def) in &defs {
             let tag: Arc<str> = (*tag).into();
-            let mut mine = creds.iter().filter(|c| *c.inbound == *tag);
+            let mine = creds.iter().filter(|c| *c.inbound == *tag);
             let inbound = match &def.kind {
                 InboundKind::Anytls(scheme) => {
                     let users = mine.map(|c| (c.anytls_hash(), accounts[&(c.user.clone(), c.inbound.clone())].account.clone())).collect();
@@ -238,13 +238,35 @@ impl Core {
                     Inbound::Shadowsocks(Arc::new(ib))
                 }
                 InboundKind::Tsubasa(spec) => {
-                    let account = mine.next().map(|c| accounts[&(c.user.clone(), c.inbound.clone())].account.clone());
+                    let old = match old_inbounds.get(&tag) {
+                        Some(Inbound::Tsubasa(old)) => Some(old),
+                        _ => None,
+                    };
                     // 参数没变就沿用上次派生的配置，免得每次下发都重跑 Argon2id
-                    let cfg = match old_inbounds.get(&tag) {
-                        Some(Inbound::Tsubasa(old)) if old.spec == *spec => old.cfg.clone(),
+                    let cfg = match old {
+                        Some(o) if o.spec == *spec => o.cfg.clone(),
                         _ => spec.config(),
                     };
-                    Inbound::Tsubasa(Arc::new(TsubasaInbound { spec: spec.clone(), cfg, account }))
+                    let old_psks = old.map(|o| &o.user_psks);
+                    let mut user_psks = HashMap::new();
+                    let mut users = Vec::new();
+                    let mut user_accounts = HashMap::new();
+                    let mut fallback_account = None;
+                    for (idx, c) in mine.enumerate() {
+                        let acc = accounts[&(c.user.clone(), c.inbound.clone())].account.clone();
+                        if fallback_account.is_none() {
+                            fallback_account = Some(acc.clone());
+                        }
+                        let psk = match old_psks.and_then(|m| m.get(&c.secret)) {
+                            Some(cached) => *cached,
+                            None => tunnel_proto::tsubasa::crypto::derive_psk(c.secret.as_bytes()),
+                        };
+                        let uid = (idx as u64) + 1;
+                        user_psks.insert(c.secret.clone(), psk);
+                        users.push((uid, psk));
+                        user_accounts.insert(uid, acc);
+                    }
+                    Inbound::Tsubasa(Arc::new(TsubasaInbound { spec: spec.clone(), cfg, users, user_psks, accounts: user_accounts, account: fallback_account }))
                 }
             };
             inbounds.insert(tag, inbound);

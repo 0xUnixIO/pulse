@@ -1,6 +1,7 @@
 //! Tsubasa 入站（多路复用可靠流）：
 //! 每个已认证的 Tsubasa 会话通过 `TsubasaMux` 承载多条可靠逻辑流，经 `Egress` 转发并按用户账号计量。
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use pulse_api::report::{Network, Outcome};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -46,33 +48,53 @@ impl TsubasaSpec {
 pub(crate) struct TsubasaInbound {
     pub spec: TsubasaSpec,
     pub cfg: TsubasaConfig,
-    /// 该入站归属的计费账号（若配置了用户则记入首位授权用户）。
+    /// `(uid, user_psk)` 列表，传给 `TsubasaServer` 做多用户认证。
+    pub users: Vec<(u64, [u8; 32])>,
+    /// `secret -> psk` 缓存，只改用户时避免对已有用户重跑 Argon2id。
+    pub user_psks: HashMap<String, [u8; 32]>,
+    /// `uid -> 计费账号` 映射。
+    pub accounts: HashMap<u64, Arc<Account>>,
+    /// 客户端直接用入站共享 `spec.key` 连入时的兜底计费账号（`uid == 0`）。
     pub account: Option<Arc<Account>>,
+}
+
+impl TsubasaInbound {
+    fn account_for(&self, uid: u64) -> Option<Arc<Account>> {
+        if uid == 0 { self.account.clone() } else { self.accounts.get(&uid).cloned() }
+    }
 }
 
 /// 端口上正在跑的 Tsubasa 服务。
 pub(crate) struct TsubasaRun {
     tag: Arc<str>,
     spec: TsubasaSpec,
+    tx_users: watch::Sender<Vec<(u64, [u8; 32])>>,
     stop: CancellationToken,
     done: JoinHandle<()>,
 }
 
 /// 让端口按当前入站配置提供 Tsubasa：没在跑、换了入站、参数（密钥等）变了，或上次没起来，就（重新）启动。
-/// 重启时旧服务连同它的会话一起停掉，旧密钥立即失效；参数没变（如只改了用户）则什么都不动，会话不断。
+/// 重启时旧服务连同它的会话一起停掉，旧密钥立即失效；参数没变（只改了用户列表）则热更新密钥表，已有会话不断。
 pub(crate) fn ensure(slot: &Mutex<Option<TsubasaRun>>, parent: &CancellationToken, bind: Option<IpAddr>, port: u16, tag: Arc<str>, shared: &Arc<Shared>) {
-    let Some(spec) = shared.tsubasa(&tag).map(|ib| ib.spec.clone()) else { return };
+    let Some(ib) = shared.tsubasa(&tag) else { return };
+    let spec = ib.spec.clone();
     let mut slot = slot.lock();
-    if slot.as_ref().is_some_and(|r| r.tag == tag && r.spec == spec && !r.done.is_finished()) {
+    if let Some(r) = slot.as_ref()
+        && r.tag == tag
+        && r.spec == spec
+        && !r.done.is_finished()
+    {
+        let _ = r.tx_users.send(ib.users.clone());
         return;
     }
     let prev = slot.take().map(|r| {
         r.stop.cancel();
         r.done
     });
+    let (tx_users, rx_users) = watch::channel(ib.users.clone());
     let stop = parent.child_token();
-    let done = tokio::spawn(run(bind, port, tag.clone(), shared.clone(), stop.clone(), prev));
-    *slot = Some(TsubasaRun { tag, spec, stop, done });
+    let done = tokio::spawn(run(bind, port, tag.clone(), shared.clone(), rx_users, stop.clone(), prev));
+    *slot = Some(TsubasaRun { tag, spec, tx_users, stop, done });
 }
 
 /// 停掉端口上的 Tsubasa 服务（端口不再是 Tsubasa 了）。
@@ -87,7 +109,15 @@ const REBIND_ATTEMPTS: u32 = 50;
 const REBIND_WAIT: Duration = Duration::from_millis(100);
 
 /// 在指定端口启动 Tsubasa UDP 服务循环，直到 `stop` 取消。`prev` 是同一端口上被换下的旧服务，等它退出后再绑定。
-async fn run(bind: Option<IpAddr>, port: u16, inbound_tag: Arc<str>, shared: Arc<Shared>, stop: CancellationToken, prev: Option<JoinHandle<()>>) {
+async fn run(
+    bind: Option<IpAddr>,
+    port: u16,
+    inbound_tag: Arc<str>,
+    shared: Arc<Shared>,
+    mut rx_users: watch::Receiver<Vec<(u64, [u8; 32])>>,
+    stop: CancellationToken,
+    prev: Option<JoinHandle<()>>,
+) {
     if let Some(prev) = prev {
         let _ = prev.await;
     }
@@ -101,12 +131,13 @@ async fn run(bind: Option<IpAddr>, port: u16, inbound_tag: Arc<str>, shared: Arc
         None => vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)],
     };
 
+    let initial_users = rx_users.borrow_and_update().clone();
     let mut attempt = 0;
     let server = loop {
         if stop.is_cancelled() {
             return;
         }
-        match TsubasaServer::bind(addrs.clone(), ib.cfg.clone()).await {
+        match TsubasaServer::bind_multi(addrs.clone(), ib.cfg.clone(), initial_users.clone()).await {
             Ok(s) => break s,
             Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < REBIND_ATTEMPTS => {
                 attempt += 1;
@@ -122,6 +153,11 @@ async fn run(bind: Option<IpAddr>, port: u16, inbound_tag: Arc<str>, shared: Arc
     loop {
         let stream = tokio::select! {
             _ = stop.cancelled() => return,
+            Ok(()) = rx_users.changed() => {
+                let users = rx_users.borrow_and_update().clone();
+                server.set_users(users);
+                continue;
+            }
             r = server.accept() => match r {
                 Ok(s) => s,
                 Err(_) => return,
@@ -138,6 +174,7 @@ async fn run(bind: Option<IpAddr>, port: u16, inbound_tag: Arc<str>, shared: Arc
 
 async fn handle_session(stream: TsubasaServerStream, inbound: Arc<TsubasaInbound>, shared: Arc<Shared>, stop: CancellationToken) {
     let source = stream.peer_addr();
+    let account = inbound.account_for(stream.user_id());
     let (_mux, mut rx_streams) = TsubasaMux::from_server(stream);
 
     loop {
@@ -148,17 +185,17 @@ async fn handle_session(stream: TsubasaServerStream, inbound: Arc<TsubasaInbound
                 None => break,
             }
         };
-        let inbound_c = inbound.clone();
+        let account_c = account.clone();
         let shared_c = shared.clone();
         let stop_c = stop.clone();
         tokio::spawn(async move {
-            handle_stream(stream, target, source, inbound_c, shared_c, stop_c).await;
+            handle_stream(stream, target, source, account_c, shared_c, stop_c).await;
         });
     }
 }
 
-async fn handle_stream(stream: TsubasaStream, target: Target, source: SocketAddr, inbound: Arc<TsubasaInbound>, shared: Arc<Shared>, stop: CancellationToken) {
-    let lease = match &inbound.account {
+async fn handle_stream(stream: TsubasaStream, target: Target, source: SocketAddr, account: Option<Arc<Account>>, shared: Arc<Shared>, stop: CancellationToken) {
+    let lease = match &account {
         Some(acc) => match acc.admit(source.ip()) {
             Ok(l) => Some(l),
             Err(e) => {
@@ -171,7 +208,7 @@ async fn handle_stream(stream: TsubasaStream, target: Target, source: SocketAddr
 
     match shared.egress.connect(&target).await {
         Ok((remote, addr)) => {
-            if let Some(acc) = &inbound.account {
+            if let Some(acc) = &account {
                 shared.access.record(acc, Network::Tcp, source, target.to_string(), Some(addr.ip()), Outcome::Ok);
             }
             if let Some(l) = lease {
@@ -185,7 +222,7 @@ async fn handle_stream(stream: TsubasaStream, target: Target, source: SocketAddr
             }
         }
         Err(e) => {
-            if let Some(acc) = &inbound.account {
+            if let Some(acc) = &account {
                 let outcome = match e {
                     DialError::Blocked => Outcome::Blocked,
                     ref e => Outcome::Failed(e.to_string()),
