@@ -21,7 +21,7 @@ use pulse_api::config::{
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
-use crate::model::inbound::{PROTOCOL_ANYTLS, PROTOCOL_SHADOWSOCKS};
+use crate::model::inbound::{PROTOCOL_ANYTLS, PROTOCOL_NYX, PROTOCOL_SHADOWSOCKS, PROTOCOL_TSUBASA};
 use crate::model::{Host, Inbound, Node, User, UserInbound};
 use crate::subscription::ss_user_key;
 
@@ -268,7 +268,9 @@ impl<'a> Builder<'a> {
                     }
                     None => self.anytls(ib, &tag),
                 },
+                PROTOCOL_NYX => self.nyx(ib, &tag),
                 PROTOCOL_SHADOWSOCKS => self.shadowsocks(ib, &tag),
+                PROTOCOL_TSUBASA => self.tsubasa(ib, &tag),
                 other => self.warnings.push(format!("入站 {tag}: 不支持的协议 {other}，已跳过")),
             }
         }
@@ -357,6 +359,55 @@ impl<'a> Builder<'a> {
         });
         self.add_users(tag, &users, |u| u.secret.clone());
         self.push_route(tag, names, Action::Anytls { inbound: tag.into() }, true, true);
+    }
+
+    fn nyx(&mut self, ib: &Inbound, tag: &str) {
+        let names = self.snap.server_names(&ib.id);
+        if names.is_empty() {
+            self.warnings.push(format!("入站 {tag}: 没有接入地址，客户端连不上"));
+        }
+        let users = self.users_of(ib);
+        self.inbounds.push(ApiInbound {
+            tag: tag.into(),
+            protocol: Protocol::Nyx { header_name: None },
+            weight: inbound_weight(ib),
+            user_speed: user_speed(ib),
+            user_burst: user_burst(ib),
+        });
+        self.add_users(tag, &users, |u| u.secret.clone());
+        self.push_route(tag, names, Action::Nyx { inbound: tag.into() }, true, true);
+    }
+
+    fn tsubasa(&mut self, ib: &Inbound, tag: &str) {
+        let Ok(port) = u16::try_from(ib.port) else {
+            self.warnings.push(format!("入站 {tag}: 端口 {} 无效，已跳过", ib.port));
+            return;
+        };
+        if ib.password.is_empty() {
+            self.warnings.push(format!("入站 {tag}: 服务端共享密码为空，已跳过"));
+            return;
+        }
+        if !self.ports.insert(port) {
+            self.warnings.push(format!("入站 {tag}: 端口 {port} 已被占用，已跳过"));
+            return;
+        }
+        let users = self.users_of(ib);
+        self.inbounds.push(ApiInbound {
+            tag: tag.into(),
+            protocol: Protocol::Tsubasa { key: ib.password.clone(), fec: true, harq: true, obfs: false, pq: true },
+            weight: inbound_weight(ib),
+            user_speed: user_speed(ib),
+            user_burst: user_burst(ib),
+        });
+        self.add_users(tag, &users, |u| u.secret.clone());
+        self.listeners.push(Listener {
+            tag: tag.into(),
+            port,
+            bind: None,
+            trusted_proxies: Vec::new(),
+            forwarders: Vec::new(),
+            kind: ListenerKind::Tsubasa { inbound: tag.into() },
+        });
     }
 
     /// 本节点是中转：按 SNI 原样转给落地接收中转的端口，带 PROXY 头。

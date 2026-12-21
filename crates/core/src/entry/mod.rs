@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use self::http::Upstreams;
 use self::prefixed::Prefixed;
 use crate::inbound::anytls::{self, Auth};
-use crate::inbound::{shadowsocks, ss_udp};
+use crate::inbound::{nyx, shadowsocks, ss_udp};
 use crate::nic::{self, MeteredTcp, Owner};
 use crate::outbound::{canonical, canonical_addr};
 use crate::proxy_protocol::{self, Parsed};
@@ -50,6 +50,7 @@ pub(crate) struct Upstream {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Anytls(Arc<str>),
+    Nyx(Arc<str>),
     Passthrough(Upstream),
     Http(Arc<str>),
 }
@@ -84,6 +85,9 @@ pub(crate) enum Kind {
     Shadowsocks {
         inbound: Arc<str>,
         relayed: Option<Routes>,
+    },
+    Tsubasa {
+        inbound: Arc<str>,
     },
     Forward(Upstream),
 }
@@ -248,6 +252,7 @@ async fn handle(tcp: TcpStream, peer: SocketAddr, spec: &PortSpec, ctx: &Arc<Ent
                 shadowsocks::serve_tcp(Prefixed::new(early.freeze(), tcp), source, ib, ctx.shared.clone(), &owner).await;
             }
         }
+        Kind::Tsubasa { .. } => {}
         Kind::Forward(up) => forward(tcp, early, source, local, up, &spec.line, ctx, &owner).await,
         Kind::Tls(routes) => tls(tcp, early, source, local, routes, spec, ctx, &owner).await,
     }
@@ -316,6 +321,18 @@ async fn tls(
                 Ok(Ok(Auth::Fallback(head))) => http::serve_fallback(Prefixed::new(head, conn)).await,
                 _ => {}
             }
+        }
+        Action::Nyx(tag) => {
+            let Ok(Ok(conn)) = timeout_at(deadline, ctx.tls.accept(Prefixed::new(buf.freeze(), tcp))).await else {
+                return;
+            };
+            let Some(inbound) = ctx.shared.nyx(tag) else {
+                return http::serve_fallback(conn).await;
+            };
+            let Some(exporter) = nyx::export_tls_keying_material(&conn) else {
+                return http::serve_fallback(conn).await;
+            };
+            nyx::run(conn, exporter, source, inbound, ctx.shared.clone(), owner).await;
         }
         Action::Http(upstream) => {
             let Ok(Ok(conn)) = timeout_at(deadline, ctx.tls.accept(Prefixed::new(buf.freeze(), tcp))).await else {

@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgExecutor;
 
 pub const PROTOCOL_ANYTLS: &str = "anytls";
+pub const PROTOCOL_NYX: &str = "nyx";
 pub const PROTOCOL_SHADOWSOCKS: &str = "shadowsocks";
+pub const PROTOCOL_TSUBASA: &str = "tsubasa";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Inbound {

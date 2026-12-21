@@ -8,7 +8,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::model::inbound::{PROTOCOL_ANYTLS, PROTOCOL_SHADOWSOCKS};
+use crate::model::inbound::{PROTOCOL_ANYTLS, PROTOCOL_NYX, PROTOCOL_SHADOWSOCKS, PROTOCOL_TSUBASA};
 use crate::model::{Host, Inbound, User};
 
 /// 一条可用线路：入站、接入地址。
@@ -43,7 +43,9 @@ pub fn links(user: &User, mut entries: Vec<Entry<'_>>) -> Vec<String> {
         let name = display_name(e.inbound, e.host, num);
         let link = match e.inbound.protocol.as_str() {
             PROTOCOL_ANYTLS => anytls_link(e.host, &user.secret, &name),
+            PROTOCOL_NYX => nyx_link(e.host, &user.secret, &name),
             PROTOCOL_SHADOWSOCKS => ss_link(e.inbound, e.host, &user.secret, &name),
+            PROTOCOL_TSUBASA => tsubasa_link(e.inbound, e.host, &name),
             _ => None,
         };
         out.extend(link);
@@ -138,6 +140,21 @@ fn anytls_link(h: &Host, password: &str, name: &str) -> Option<String> {
     q.sort_by(|a, b| a.0.cmp(b.0));
     let query: Vec<String> = q.iter().map(|(k, v)| format!("{k}={}", query_escape(v))).collect();
     Some(format!("anytls://{}@{}:{}?{}#{}", path_escape(password), h.address, h.port, query.join("&"), path_escape(name)))
+}
+
+fn nyx_link(h: &Host, password: &str, name: &str) -> Option<String> {
+    let mut q = vec![("sni", h.server_name().to_string())];
+    if h.allow_insecure {
+        q.push(("insecure", "1".into()));
+    }
+    q.sort_by(|a, b| a.0.cmp(b.0));
+    let query: Vec<String> = q.iter().map(|(k, v)| format!("{k}={}", query_escape(v))).collect();
+    Some(format!("nyx://{}@{}:{}?{}#{}", path_escape(password), h.address, h.port, query.join("&"), path_escape(name)))
+}
+
+fn tsubasa_link(ib: &Inbound, h: &Host, name: &str) -> Option<String> {
+    let port = if h.port > 0 { h.port } else { ib.port };
+    Some(format!("tsubasa://{}@{}:{}?fec=1&pq=1&obfs=0#{}", path_escape(&ib.password), h.address, port, path_escape(name)))
 }
 
 /// SS2022 每个用户的 PSK：由用户密钥派生，与节点端用的相同。

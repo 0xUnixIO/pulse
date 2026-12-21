@@ -9,13 +9,17 @@ use tokio::sync::Semaphore;
 
 use crate::access::AccessLog;
 use crate::inbound::anytls::AnytlsInbound;
+use crate::inbound::nyx::NyxInbound;
 use crate::inbound::shadowsocks::SsInbound;
+use crate::inbound::tsubasa::TsubasaInbound;
 use crate::nic::Nic;
 use crate::outbound::Egress;
 
 pub(crate) enum Inbound {
     Anytls(Arc<AnytlsInbound>),
+    Nyx(Arc<NyxInbound>),
     Shadowsocks(Arc<SsInbound>),
+    Tsubasa(Arc<TsubasaInbound>),
 }
 
 #[derive(Clone, Debug)]
@@ -66,9 +70,23 @@ impl Shared {
         }
     }
 
+    pub fn nyx(&self, tag: &str) -> Option<Arc<NyxInbound>> {
+        match self.inbounds.load().get(tag)? {
+            Inbound::Nyx(i) => Some(i.clone()),
+            _ => None,
+        }
+    }
+
     pub fn shadowsocks(&self, tag: &str) -> Option<Arc<SsInbound>> {
         match self.inbounds.load().get(tag)? {
             Inbound::Shadowsocks(i) => Some(i.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn tsubasa(&self, tag: &str) -> Option<Arc<TsubasaInbound>> {
+        match self.inbounds.load().get(tag)? {
+            Inbound::Tsubasa(i) => Some(i.clone()),
             _ => None,
         }
     }

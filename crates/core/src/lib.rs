@@ -32,7 +32,9 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use tunnel_proto::anytls::padding::Scheme;
 use tunnel_proto::anytls::server::Options as AnytlsOptions;
+use tunnel_proto::nyx::ReplayCache as NyxReplayCache;
 use tunnel_proto::ss;
+use tunnel_proto::tsubasa::session::TsubasaConfig;
 
 use crate::entry::tls::{CertSet, CertStore};
 
@@ -42,7 +44,9 @@ use access::AccessLog;
 use entry::http::Upstreams;
 use entry::{Action, EntryCtx, Kind, Port, PortSpec, Routes, Upstream};
 use inbound::anytls::AnytlsInbound;
+use inbound::nyx::NyxInbound;
 use inbound::shadowsocks::SsInbound;
+use inbound::tsubasa::TsubasaInbound;
 use outbound::Egress;
 use relay::LineCounters;
 use state::{Inbound, Shared, Tuning};
@@ -217,17 +221,25 @@ impl Core {
         let mut inbounds: HashMap<Arc<str>, Inbound> = HashMap::new();
         for (tag, def) in &defs {
             let tag: Arc<str> = (*tag).into();
-            let mine = creds.iter().filter(|c| *c.inbound == *tag);
+            let mut mine = creds.iter().filter(|c| *c.inbound == *tag);
             let inbound = match &def.kind {
                 InboundKind::Anytls(scheme) => {
                     let users = mine.map(|c| (c.anytls_hash(), accounts[&(c.user.clone(), c.inbound.clone())].account.clone())).collect();
                     let opts = AnytlsOptions { padding: scheme.clone(), ..AnytlsOptions::default() };
                     Inbound::Anytls(Arc::new(AnytlsInbound { opts, users }))
                 }
+                InboundKind::Nyx { header_name } => {
+                    let users = mine.map(|c| (c.secret.as_bytes().to_vec(), accounts[&(c.user.clone(), c.inbound.clone())].account.clone())).collect();
+                    Inbound::Nyx(Arc::new(NyxInbound { header_name: header_name.clone(), replay: Arc::new(NyxReplayCache::new(5)), users }))
+                }
                 InboundKind::Shadowsocks { method, key } => {
                     let users = mine.map(|c| (c.ss_key.clone(), accounts[&(c.user.clone(), c.inbound.clone())].account.clone()));
                     let ib = SsInbound::new(*method, key, users).map_err(|e| invalid(format!("inbound {tag}: {e}")))?;
                     Inbound::Shadowsocks(Arc::new(ib))
+                }
+                InboundKind::Tsubasa(cfg) => {
+                    let account = mine.next().map(|c| accounts[&(c.user.clone(), c.inbound.clone())].account.clone());
+                    Inbound::Tsubasa(Arc::new(TsubasaInbound { cfg: cfg.clone(), account }))
                 }
             };
             inbounds.insert(tag, inbound);
@@ -238,7 +250,8 @@ impl Core {
         let mut new_udp = HashMap::new();
         for l in &listeners {
             let existing = st.ports.get(&l.key);
-            if existing.is_none() {
+            let is_tsubasa = matches!(l.kind, Kind::Tsubasa { .. });
+            if existing.is_none() && !is_tsubasa {
                 let s = entry::bind_tcp(l.key.0, l.key.1).map_err(|source| ApplyError::Bind { port: l.key.1, source })?;
                 new_tcp.insert(l.key, s);
             }
@@ -284,6 +297,10 @@ impl Core {
         for l in listeners {
             let line = st.lines.entry(l.tag.to_string()).or_default().clone();
             let is_ss = matches!(l.kind, Kind::Shadowsocks { .. });
+            let tsubasa_tag = match &l.kind {
+                Kind::Tsubasa { inbound } => Some(inbound.clone()),
+                _ => None,
+            };
             let port = match st.ports.remove(&l.key) {
                 Some(port) => {
                     let old = port.spec.load_full();
@@ -304,12 +321,13 @@ impl Core {
                         stop,
                         udp: Mutex::new(None),
                     });
-                    let tcp = new_tcp.remove(&l.key).expect("新端口已绑定");
-                    match TcpListener::from_std(tcp) {
-                        Ok(listener) => {
-                            tokio::spawn(entry::accept_loop(listener, port.clone(), self.ctx.clone()));
+                    if let Some(tcp) = new_tcp.remove(&l.key) {
+                        match TcpListener::from_std(tcp) {
+                            Ok(listener) => {
+                                tokio::spawn(entry::accept_loop(listener, port.clone(), self.ctx.clone()));
+                            }
+                            Err(e) => tracing::error!("端口 {} 无法交给运行时: {e}", l.key.1),
                         }
-                        Err(e) => tracing::error!("端口 {} 无法交给运行时: {e}", l.key.1),
                     }
                     port
                 }
@@ -319,6 +337,13 @@ impl Core {
                     && let Err(e) = entry::start_udp(udp, &port, shared)
                 {
                     tracing::error!("端口 {} 的 UDP 无法启动: {e}", l.key.1);
+                }
+            } else if let Some(tag) = tsubasa_tag {
+                let mut udp_guard = port.udp.lock();
+                if udp_guard.is_none() {
+                    let t_stop = port.stop.child_token();
+                    *udp_guard = Some(t_stop.clone());
+                    tokio::spawn(inbound::tsubasa::run(l.key.0, l.key.1, tag, shared.clone(), t_stop));
                 }
             } else if let Some(stop) = port.udp.lock().take() {
                 stop.cancel();
@@ -430,7 +455,9 @@ fn tuning(l: &api::NodeLimits) -> Tuning {
 
 enum InboundKind {
     Anytls(Scheme),
+    Nyx { header_name: String },
     Shadowsocks { method: ss::Method, key: String },
+    Tsubasa(TsubasaConfig),
 }
 
 struct InboundDef {
@@ -454,12 +481,26 @@ fn compile_inbounds(list: &[api::Inbound]) -> Result<HashMap<&str, InboundDef>, 
                 None => InboundKind::Anytls(Scheme::default()),
                 Some(p) => InboundKind::Anytls(Scheme::new(p).ok_or_else(|| invalid(format!("inbound {}: bad padding", ib.tag)))?),
             },
+            api::Protocol::Nyx { header_name } => {
+                InboundKind::Nyx { header_name: header_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("X-Request-Id").to_string() }
+            }
             api::Protocol::Shadowsocks { method, key } => {
                 let m = ss::method(method).map_err(|e| invalid(format!("inbound {}: {e}", ib.tag)))?;
                 if ss::key(m, key).is_err() {
                     return Err(invalid(format!("inbound {}: server key must be base64 of {} bytes", ib.tag, m.key_len())));
                 }
                 InboundKind::Shadowsocks { method: m, key: key.clone() }
+            }
+            api::Protocol::Tsubasa { key, fec, harq, obfs, pq } => {
+                if key.is_empty() {
+                    return Err(invalid(format!("inbound {}: tsubasa key cannot be empty", ib.tag)));
+                }
+                let mut cfg = TsubasaConfig::from_password(key);
+                cfg.fec = *fec;
+                cfg.harq = *harq;
+                cfg.obfs = *obfs;
+                cfg.pq = *pq;
+                InboundKind::Tsubasa(cfg)
             }
         };
         let limits =
@@ -508,11 +549,11 @@ fn compile_users(list: &[api::User], defs: &HashMap<&str, InboundDef>, warnings:
                 continue;
             }
             let ss_key = match &def.kind {
-                InboundKind::Anytls(_) if a.secret.is_empty() => {
+                InboundKind::Anytls(_) | InboundKind::Nyx { .. } if a.secret.is_empty() => {
                     warnings.push(format!("user {}: empty password on {}", u.name, a.inbound));
                     continue;
                 }
-                InboundKind::Anytls(_) => Bytes::new(),
+                InboundKind::Anytls(_) | InboundKind::Nyx { .. } | InboundKind::Tsubasa(_) => Bytes::new(),
                 InboundKind::Shadowsocks { method, .. } => match ss::key(*method, &a.secret).ok() {
                     Some(k) => k,
                     None => {
@@ -565,10 +606,14 @@ fn compile_listeners(list: &[api::Listener], defs: &HashMap<&str, InboundDef>) -
             Some(InboundDef { kind: InboundKind::Anytls(_), .. }) => Ok(Arc::<str>::from(tag)),
             _ => Err(invalid(format!("listener {}: {tag} is not an anytls inbound", l.tag))),
         };
+        let nyx = |tag: &str| match defs.get(tag) {
+            Some(InboundDef { kind: InboundKind::Nyx { .. }, .. }) => Ok(Arc::<str>::from(tag)),
+            _ => Err(invalid(format!("listener {}: {tag} is not a nyx inbound", l.tag))),
+        };
         let kind = match &l.kind {
             api::ListenerKind::Tls { routes, default } => {
-                let mut r = compile_routes(routes, &anytls, &l.tag)?;
-                r.default = default.as_ref().map(|a| compile_action(a, &anytls, &l.tag)).transpose()?;
+                let mut r = compile_routes(routes, &anytls, &nyx, &l.tag)?;
+                r.default = default.as_ref().map(|a| compile_action(a, &anytls, &nyx, &l.tag)).transpose()?;
                 Kind::Tls(r)
             }
             api::ListenerKind::Shadowsocks { inbound, relayed } => match defs.get(inbound.as_str()) {
@@ -576,10 +621,14 @@ fn compile_listeners(list: &[api::Listener], defs: &HashMap<&str, InboundDef>) -
                     if !relayed.is_empty() && l.trusted_proxies.is_empty() {
                         return Err(invalid(format!("listener {}: relayed routes need trusted_proxies", l.tag)));
                     }
-                    let relayed = (!relayed.is_empty()).then(|| compile_routes(relayed, &anytls, &l.tag)).transpose()?;
+                    let relayed = (!relayed.is_empty()).then(|| compile_routes(relayed, &anytls, &nyx, &l.tag)).transpose()?;
                     Kind::Shadowsocks { inbound: inbound.as_str().into(), relayed }
                 }
                 _ => return Err(invalid(format!("listener {}: {inbound} is not a shadowsocks inbound", l.tag))),
+            },
+            api::ListenerKind::Tsubasa { inbound } => match defs.get(inbound.as_str()) {
+                Some(InboundDef { kind: InboundKind::Tsubasa(_), .. }) => Kind::Tsubasa { inbound: inbound.as_str().into() },
+                _ => return Err(invalid(format!("listener {}: {inbound} is not a tsubasa inbound", l.tag))),
             },
             api::ListenerKind::Forward(up) => Kind::Forward(compile_upstream(up, &l.tag)?),
         };
@@ -588,10 +637,15 @@ fn compile_listeners(list: &[api::Listener], defs: &HashMap<&str, InboundDef>) -
     Ok(out)
 }
 
-fn compile_routes(routes: &[api::Route], anytls: &impl Fn(&str) -> Result<Arc<str>, ApplyError>, listener: &str) -> Result<Routes, ApplyError> {
+fn compile_routes(
+    routes: &[api::Route],
+    anytls: &impl Fn(&str) -> Result<Arc<str>, ApplyError>,
+    nyx: &impl Fn(&str) -> Result<Arc<str>, ApplyError>,
+    listener: &str,
+) -> Result<Routes, ApplyError> {
     let mut r = Routes::default();
     for route in routes {
-        let action = compile_action(&route.action, anytls, listener)?;
+        let action = compile_action(&route.action, anytls, nyx, listener)?;
         if route.sni.is_empty() {
             return Err(invalid(format!("listener {listener}: route without sni")));
         }
@@ -617,7 +671,7 @@ fn check_certificates(list: &[api::Listener], certs: &CertSet, warnings: &mut Ve
     for l in list {
         let routes = match &l.kind {
             api::ListenerKind::Tls { routes, .. } | api::ListenerKind::Shadowsocks { relayed: routes, .. } => routes,
-            api::ListenerKind::Forward(_) => continue,
+            api::ListenerKind::Tsubasa { .. } | api::ListenerKind::Forward(_) => continue,
         };
         for r in routes.iter().filter(|r| !matches!(r.action, api::Action::Passthrough(_))) {
             for sni in &r.sni {
@@ -630,9 +684,15 @@ fn check_certificates(list: &[api::Listener], certs: &CertSet, warnings: &mut Ve
     }
 }
 
-fn compile_action(a: &api::Action, anytls: &impl Fn(&str) -> Result<Arc<str>, ApplyError>, listener: &str) -> Result<Action, ApplyError> {
+fn compile_action(
+    a: &api::Action,
+    anytls: &impl Fn(&str) -> Result<Arc<str>, ApplyError>,
+    nyx: &impl Fn(&str) -> Result<Arc<str>, ApplyError>,
+    listener: &str,
+) -> Result<Action, ApplyError> {
     Ok(match a {
         api::Action::Anytls { inbound } => Action::Anytls(anytls(inbound)?),
+        api::Action::Nyx { inbound } => Action::Nyx(nyx(inbound)?),
         api::Action::Passthrough(up) => Action::Passthrough(compile_upstream(up, listener)?),
         api::Action::Http { upstream } => {
             check_host_port(upstream, listener)?;

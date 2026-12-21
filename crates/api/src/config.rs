@@ -80,6 +80,8 @@ pub enum ListenerKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         relayed: Vec<Route>,
     },
+    /// Tsubasa 自适应抗丢包 UDP 隧道。
+    Tsubasa { inbound: String },
     /// 整个端口原样转发，用于中转线路。
     Forward(Upstream),
 }
@@ -97,6 +99,8 @@ pub struct Route {
 pub enum Action {
     /// 终止 TLS，按 AnyTLS 认证；认证失败时像普通网站一样回应。
     Anytls { inbound: String },
+    /// 终止 TLS，按 Nyx 认证（绑定 TLS Exporter）；认证失败时回落普通网站。
+    Nyx { inbound: String },
     /// 不解密，原样转给上游。
     Passthrough(Upstream),
     /// 终止 TLS，反向代理到 HTTP 上游，支持 WebSocket。
@@ -155,12 +159,33 @@ pub enum Protocol {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         padding: Option<String>,
     },
+    Nyx {
+        /// HTTP 握手伪装头名；缺省为 `X-Request-Id`。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header_name: Option<String>,
+    },
     Shadowsocks {
         /// 如 `2022-blake3-aes-128-gcm`。
         method: String,
         /// 服务端 PSK，base64。
         key: String,
     },
+    Tsubasa {
+        /// 服务端共享密码。
+        key: String,
+        #[serde(default = "default_true")]
+        fec: bool,
+        #[serde(default = "default_true")]
+        harq: bool,
+        #[serde(default)]
+        obfs: bool,
+        #[serde(default = "default_true")]
+        pq: bool,
+    },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

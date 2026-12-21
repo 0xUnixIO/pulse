@@ -34,6 +34,7 @@ fn list(names: &[&String]) -> String {
 fn action(a: &Action) -> String {
     match a {
         Action::Anytls { inbound } => format!("AnyTLS {inbound}"),
+        Action::Nyx { inbound } => format!("Nyx {inbound}"),
         Action::Passthrough(u) => format!("原样转发 → {}{}", u.upstream, if u.proxy_protocol { "（带 PROXY 头）" } else { "" }),
         Action::Http { upstream } => format!("HTTP 反代 → {upstream}"),
     }
@@ -61,6 +62,9 @@ fn describe(out: &mut String, cfg: &NodeConfig) {
                 for r in relayed {
                     let _ = writeln!(out, "      中转来的 TLS {} → {}", r.sni.join(", "), action(&r.action));
                 }
+            }
+            ListenerKind::Tsubasa { inbound } => {
+                let _ = writeln!(out, "   :{} Tsubasa UDP {inbound}", l.port);
             }
             ListenerKind::Forward(u) => {
                 let _ = writeln!(out, "   :{} 整端口转发 → {}{trusted}", l.port, u.upstream);

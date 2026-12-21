@@ -16,7 +16,7 @@ use sqlx::PgConnection;
 
 use crate::error::{ApiError, ApiResult};
 use crate::http::JsonBody;
-use crate::model::inbound::{PROTOCOL_ANYTLS, PROTOCOL_SHADOWSOCKS};
+use crate::model::inbound::{PROTOCOL_ANYTLS, PROTOCOL_NYX, PROTOCOL_SHADOWSOCKS, PROTOCOL_TSUBASA};
 use crate::model::{Host, Inbound, UserInbound};
 use crate::state::AppState;
 
@@ -97,6 +97,7 @@ fn trim_inbound(ib: &mut Inbound) {
 fn default_tag(ib: &Inbound) -> String {
     match ib.protocol.as_str() {
         PROTOCOL_ANYTLS => format!("anytls-{}", &ib.id[ib.id.len().saturating_sub(6)..]),
+        PROTOCOL_NYX => format!("nyx-{}", &ib.id[ib.id.len().saturating_sub(6)..]),
         _ => format!("{}-{}", ib.protocol, ib.port),
     }
 }
@@ -126,14 +127,27 @@ fn check_protocol(ib: &mut Inbound) -> ApiResult<()> {
                 return Err(ApiError::bad(format!("invalid shadowsocks password: must be a base64 key of {want} bytes for {}", ib.method)));
             }
         }
-        // AnyTLS 用每个用户自己的密码，走节点的 TLS 入口
-        PROTOCOL_ANYTLS => {
+        // AnyTLS / Nyx 用每个用户自己的密码，走节点的 TLS 入口
+        PROTOCOL_ANYTLS | PROTOCOL_NYX => {
             ib.method.clear();
             ib.password.clear();
             ib.port = 0;
             ib.forwarders.clear();
         }
-        other => return Err(ApiError::bad(format!("unsupported protocol: {other} (only anytls and shadowsocks are supported)"))),
+        // Tsubasa 独立监听 UDP 端口，需要服务端共享密码
+        PROTOCOL_TSUBASA => {
+            if !(1..=65535).contains(&ib.port) {
+                return Err(ApiError::bad("port must be between 1 and 65535"));
+            }
+            if ib.relay_to.is_some() {
+                return Err(ApiError::bad("only anytls inbounds can relay"));
+            }
+            if ib.password.is_empty() {
+                ib.password = crate::domain::groups::new_secret(PROTOCOL_ANYTLS, "");
+            }
+            ib.forwarders.clear();
+        }
+        other => return Err(ApiError::bad(format!("unsupported protocol: {other} (supported: anytls, nyx, shadowsocks, tsubasa)"))),
     }
     Ok(())
 }
