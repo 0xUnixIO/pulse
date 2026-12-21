@@ -827,28 +827,30 @@ fn tsubasa_config(revision: u64, port: u16, key: &str, users: &[&str]) -> NodeCo
     }
 }
 
-async fn tsubasa_connect(port: u16, key: &str) -> std::io::Result<tunnel_proto::tsubasa::session::TsubasaClient> {
+async fn tsubasa_connect(port: u16, key: &str) -> std::io::Result<tunnel_proto::tsubasa::stream::TsubasaMux> {
     let mut cfg = tunnel_proto::tsubasa::session::TsubasaConfig::from_password(key);
     cfg.pq = false;
     cfg.calibrate = false;
-    tunnel_proto::tsubasa::session::TsubasaClient::connect(SocketAddr::from(([127, 0, 0, 1], port)), cfg).await
+    let client = tunnel_proto::tsubasa::session::TsubasaClient::connect(SocketAddr::from(([127, 0, 0, 1], port)), cfg).await?;
+    Ok(tunnel_proto::tsubasa::stream::TsubasaMux::from_client(Arc::new(client)))
 }
 
-/// 经隧道发一个 UDP 包给回显服务，返回回包的载荷（去掉地址头）；超时为 None。
-async fn tsubasa_echo(c: &tunnel_proto::tsubasa::session::TsubasaClient, echo: SocketAddr, msg: &[u8], wait: Duration) -> Option<Vec<u8>> {
-    let mut pkt = socks_addr(echo);
-    pkt.extend_from_slice(msg);
-    c.send(&pkt).await.ok()?;
-    let reply = timeout(wait, c.recv()).await.ok()?.ok()?;
-    let head = socks_addr(echo).len();
-    Some(reply[head..].to_vec())
+/// 经 TsubasaMux 开一条流连回显服务，写并读回同等长度的数据；超时或失败为 None。
+async fn tsubasa_echo(mux: &tunnel_proto::tsubasa::stream::TsubasaMux, echo: SocketAddr, msg: &[u8], wait: Duration) -> Option<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let target = tunnel_proto::addr::Target::from(echo);
+    let mut s = timeout(wait, mux.open_stream(&target)).await.ok()?.ok()?;
+    timeout(wait, s.write_all(msg)).await.ok()?.ok()?;
+    let mut buf = vec![0u8; msg.len()];
+    timeout(wait, s.read_exact(&mut buf)).await.ok()?.ok()?;
+    Some(buf)
 }
 
 #[tokio::test]
 async fn tsubasa_key_change_replaces_listener() {
     let env = env(false);
     let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let echo = echo_udp().await;
+    let echo = echo_tcp().await;
 
     env.core.apply(&tsubasa_config(1, port, "key-one", &["alice"])).unwrap();
     let first = tsubasa_connect(port, "key-one").await.unwrap();
