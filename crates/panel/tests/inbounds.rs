@@ -48,7 +48,7 @@ async fn create_validate_and_update_inbounds() {
         (
             json!({"node_id": n1, "protocol": "vless", "port": 443}),
             StatusCode::BAD_REQUEST,
-            "unsupported protocol: vless (only anytls and shadowsocks are supported)",
+            "unsupported protocol: vless (supported: anytls, nyx, shadowsocks, tsubasa)",
         ),
         (json!({"node_id": n1, "protocol": "shadowsocks", "port": 70000}), StatusCode::BAD_REQUEST, "port must be between 1 and 65535"),
         (json!({"node_id": n1, "protocol": "shadowsocks"}), StatusCode::BAD_REQUEST, "port must be between 1 and 65535"),
