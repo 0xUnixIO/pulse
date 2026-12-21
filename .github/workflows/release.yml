@@ -88,8 +88,11 @@ jobs:
       - run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
       - name: Build
         # jemalloc 编译时定死内存页大小：ARM 按 64 KB 编，4 KB 和 64 KB 页的内核都能跑；x86 只有 4 KB。
+        # ARM musl-gcc 默认开启 -moutline-atomics 会引用 libgcc 的 __aarch64_*，导致 jemalloc configure 原子操作检测失败。
         env:
           JEMALLOC_SYS_WITH_LG_PAGE: ${{ matrix.arch == 'aarch64' && '16' || '12' }}
+          CFLAGS: ${{ matrix.arch == 'aarch64' && '-mno-outline-atomics' || '' }}
+          CFLAGS_aarch64_unknown_linux_musl: -mno-outline-atomics
         run: cargo build --release --locked --target ${{ matrix.arch }}-unknown-linux-musl -p pulse-node -p pulse-panel
       - name: Package
         run: |
