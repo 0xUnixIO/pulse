@@ -42,6 +42,8 @@ function rateText(rate: number | undefined) {
 function protocolName(p: string) {
   if (p === "shadowsocks") return "Shadowsocks"
   if (p === "anytls") return "AnyTLS"
+  if (p === "nyx") return "Nyx"
+  if (p === "tsubasa") return "Tsubasa"
   return p.toUpperCase()
 }
 

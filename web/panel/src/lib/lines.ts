@@ -19,7 +19,10 @@ export type Line = {
 }
 
 export function protocolLabel(ib: Pick<Inbound, "protocol" | "port">) {
-  return ib.protocol === "shadowsocks" ? `SS :${ib.port}` : "AnyTLS"
+  if (ib.protocol === "shadowsocks") return `SS :${ib.port}`
+  if (ib.protocol === "tsubasa") return `Tsubasa :${ib.port}`
+  if (ib.protocol === "nyx") return "Nyx"
+  return "AnyTLS"
 }
 
 export function buildLines(inbounds: Inbound[], nodes: Node[], hosts: Host[], userCounts: Record<string, number> = {}): Line[] {

@@ -21,8 +21,8 @@ type NodeConfig = {
   certificates?: { names: string[] }[]
 }
 
-const KIND: Record<string, string> = { tls: "TLS 入口", shadowsocks: "Shadowsocks" }
-const PROTOCOL: Record<string, string> = { anytls: "AnyTLS", shadowsocks: "Shadowsocks" }
+const KIND: Record<string, string> = { tls: "TLS 入口", shadowsocks: "Shadowsocks", tsubasa: "Tsubasa UDP", forward: "端口转发" }
+const PROTOCOL: Record<string, string> = { anytls: "AnyTLS", nyx: "Nyx", shadowsocks: "Shadowsocks", tsubasa: "Tsubasa" }
 
 /**
  * 面板此刻会下发给这台节点的配置。离线也能看（是面板算出来的，不是从节点读的）。

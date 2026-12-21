@@ -72,7 +72,9 @@ type Draft = {
 
 const PROTOCOLS: { value: InboundProtocol; title: string; description: string }[] = [
   { value: "anytls", title: "AnyTLS", description: "走节点的 TLS 入口，按域名分流，证书自动申请。可以做中转。" },
+  { value: "nyx", title: "Nyx", description: "TLS 1.3 原生零冗余传输，绑定 TLS Exporter 抗重放与回落探测。" },
   { value: "shadowsocks", title: "Shadowsocks 2022", description: "单独监听一个端口。可以做落地，接收别的节点的中转。" },
+  { value: "tsubasa", title: "Tsubasa", description: "单独监听 UDP 端口，GF(256) 自适应 FEC + HARQ 抗高丢包与乱序。" },
 ]
 
 const METHOD_ITEMS = SS_METHODS.map((m) => ({ label: m, value: m }))
@@ -251,7 +253,10 @@ function InboundForm({
 
   const node = nodesById.get(d.node_id)
   const ss = d.protocol === "shadowsocks"
-  const relaying = !ss && d.relay && !!d.relay_to
+  const tsubasa = d.protocol === "tsubasa"
+  const hasPort = ss || tsubasa
+  const canRelay = d.protocol === "anytls"
+  const relaying = canRelay && d.relay && !!d.relay_to
   const others = data.inbounds.filter((i) => i.id !== current?.id)
   const sameNode = others.filter((i) => i.node_id === d.node_id)
   const usedPorts = new Set(sameNode.filter((i) => i.port > 0).map((i) => i.port))
@@ -271,9 +276,9 @@ function InboundForm({
   const relayIssue = d.relay && d.relay_to ? relayProblem({ id: current?.id ?? "", node_id: d.node_id, relay_to: d.relay_to } as Inbound, data.nodes, data.inbounds) : null
 
   const takenNames = React.useMemo(() => {
-    const anytls = new Set(sameNode.filter((i) => i.protocol === "anytls").map((i) => i.id))
+    const tlsSet = new Set(sameNode.filter((i) => i.protocol === "anytls" || i.protocol === "nyx").map((i) => i.id))
     const m = new Map<string, string>()
-    for (const h of data.hosts) if (anytls.has(h.inbound_id)) m.set(serverName({ sni: h.sni ?? "", address: h.address }), labelOf(h.inbound_id))
+    for (const h of data.hosts) if (tlsSet.has(h.inbound_id)) m.set(serverName({ sni: h.sni ?? "", address: h.address }), labelOf(h.inbound_id))
     return m
     // sameNode 每次渲染都是新数组，按它的来源算
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -335,7 +340,7 @@ function InboundForm({
             : {
                 ...h,
                 address: h.address === prev.address ? next.address : h.address,
-                port: !ss && h.port === String(entryPort(prev)) ? String(entryPort(next)) : h.port,
+                port: !hasPort && h.port === String(entryPort(prev)) ? String(entryPort(next)) : h.port,
               }
         )
       )
@@ -344,12 +349,13 @@ function InboundForm({
 
   function setProtocol(p: InboundProtocol) {
     if (p === d.protocol) return
-    if (p === "shadowsocks") {
+    if (p === "shadowsocks" || p === "tsubasa") {
       const port = d.port || String(randomPort(usedPorts))
-      patch({ protocol: p, port, password: d.password || newSsKey(d.method), relay: false })
+      const password = d.password || (p === "shadowsocks" ? newSsKey(d.method) : newSsKey("2022-blake3-aes-256-gcm"))
+      patch({ protocol: p, port, password, relay: false })
       followPort(String(entryPort(node)), port)
     } else {
-      patch({ protocol: p })
+      patch({ protocol: p, ...(p === "nyx" ? { relay: false } : {}) })
       followPort(d.port, String(entryPort(node)))
     }
   }
@@ -387,7 +393,7 @@ function InboundForm({
           .map((b) => `「${labelOf(b.id)}」`)
           .join("、")}经它落地。先把这些线路改成直连或换个落地。`
     }
-    if (ss) {
+    if (hasPort) {
       const p = Number(d.port)
       if (!d.port.trim()) e.port = "请填写端口"
       else if (!Number.isInteger(p) || p < 1 || p > 65535) e.port = "端口要在 1–65535 之间"
@@ -395,11 +401,15 @@ function InboundForm({
         const clash = sameNode.find((i) => i.port === p)
         if (clash) e.port = `端口 ${p} 已被本节点的「${labelOf(clash.id)}」占用`
       }
-      const len = ssKeyLength(d.password)
-      if (!d.password.trim()) e.password = "请填写密钥，或点“重新生成”"
-      else if (len === null) e.password = "密钥要是标准 base64，可以点“重新生成”"
-      else if (len !== ssKeyBytes(d.method)) e.password = `${d.method} 要 ${ssKeyBytes(d.method)} 字节的密钥，现在是 ${len} 字节；点“重新生成”即可`
-    } else if (d.relay) {
+      if (ss) {
+        const len = ssKeyLength(d.password)
+        if (!d.password.trim()) e.password = "请填写密钥，或点“重新生成”"
+        else if (len === null) e.password = "密钥要是标准 base64，可以点“重新生成”"
+        else if (len !== ssKeyBytes(d.method)) e.password = `${d.method} 要 ${ssKeyBytes(d.method)} 字节的密钥，现在是 ${len} 字节；点“重新生成”即可`
+      } else if (!d.password.trim()) {
+        e.password = "请填写共享密码，或点“重新生成”"
+      }
+    } else if (canRelay && d.relay) {
       if (!d.relay_to) e.relay_to = "请选择落地节点"
       else if (d.relay_to === d.node_id) e.relay_to = "不能中转到自己所在的节点"
     }
@@ -450,9 +460,10 @@ function InboundForm({
       user_speed_mbps: d.speed.trim() ? Number(d.speed) : null,
       user_burst_mb: d.burstOn ? Math.round(Number(d.burstGb) * 1024) : null,
       user_burst_mbps: d.burstOn ? Number(d.burstMbps) : null,
-      relay_to: !ss && d.relay && d.relay_to ? d.relay_to : null,
+      relay_to: canRelay && d.relay && d.relay_to ? d.relay_to : null,
     }
     if (ss) Object.assign(body, { port: Number(d.port), method: d.method, password: d.password.trim(), forwarders: splitForwarders(d.forwarders) })
+    else if (tsubasa) Object.assign(body, { port: Number(d.port), password: d.password.trim() })
 
     setSaving(true)
     const creating = !current
@@ -621,9 +632,9 @@ function InboundForm({
                   {current ? <FieldDescription>协议创建后不能改；要换协议，请新建一个入站。</FieldDescription> : null}
                 </FieldSet>
 
-                {ss ? (
+                {hasPort ? (
                   <>
-                    <div className="grid gap-5 sm:grid-cols-[9rem_minmax(0,1fr)]">
+                    <div className={ss ? "grid gap-5 sm:grid-cols-[9rem_minmax(0,1fr)]" : "grid gap-5 sm:grid-cols-[9rem]"}>
                       <Field data-invalid={invalid("port")}>
                         <FieldLabel htmlFor="inbound-port">
                           端口 <span className="text-destructive" aria-hidden>*</span>
@@ -653,22 +664,24 @@ function InboundForm({
                         </InputGroup>
                         {err("port") ? <FieldError id="inbound-port-error">{err("port")}</FieldError> : null}
                       </Field>
-                      <Field data-invalid={invalid("method")}>
-                        <FieldLabel htmlFor="inbound-method">加密方式</FieldLabel>
-                        <Select items={METHOD_ITEMS} value={d.method} onValueChange={(v) => v && setMethod(v as string)}>
-                          <SelectTrigger id="inbound-method" className="w-full font-mono text-xs" aria-invalid={invalid("method")}>
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {METHOD_ITEMS.map((m) => (
-                              <SelectItem key={m.value} value={m.value} className="font-mono text-xs">
-                                {m.label}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                        {err("method") ? <FieldError>{err("method")}</FieldError> : null}
-                      </Field>
+                      {ss ? (
+                        <Field data-invalid={invalid("method")}>
+                          <FieldLabel htmlFor="inbound-method">加密方式</FieldLabel>
+                          <Select items={METHOD_ITEMS} value={d.method} onValueChange={(v) => v && setMethod(v as string)}>
+                            <SelectTrigger id="inbound-method" className="w-full font-mono text-xs" aria-invalid={invalid("method")}>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {METHOD_ITEMS.map((m) => (
+                                <SelectItem key={m.value} value={m.value} className="font-mono text-xs">
+                                  {m.label}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                          {err("method") ? <FieldError>{err("method")}</FieldError> : null}
+                        </Field>
+                      ) : null}
                     </div>
                     <FieldDescription className="-mt-2">客户端直连这个端口，节点的防火墙要放行它。</FieldDescription>
 
@@ -741,7 +754,7 @@ function InboundForm({
                   </>
                 ) : (
                   <FieldDescription>
-                    AnyTLS 没有自己的端口：客户端连节点的 TLS 入口（{entryPort(node)} 端口），节点按接入地址的域名分流，证书由面板自动申请并下发。
+                    {d.protocol === "nyx" ? "Nyx" : "AnyTLS"} 没有自己的端口：客户端连节点的 TLS 入口（{entryPort(node)} 端口），节点按接入地址的域名分流，证书由面板自动申请并下发。
                   </FieldDescription>
                 )}
               </FieldGroup>
@@ -781,6 +794,8 @@ function InboundForm({
                     {err("forwarders") ? <FieldError id="inbound-forwarders-error">{err("forwarders")}</FieldError> : null}
                   </Field>
                 </FieldGroup>
+              ) : !canRelay ? (
+                <FieldDescription>{tsubasa ? "Tsubasa" : "Nyx"} 入站直连出站。</FieldDescription>
               ) : (
                 <FieldGroup>
                   <RadioGroup

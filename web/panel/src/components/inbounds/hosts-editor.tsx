@@ -23,6 +23,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
+import type { InboundProtocol } from "@/lib/types"
 import { useAuthErrorHandler } from "@/hooks/useAuthErrorHandler"
 import { api } from "@/lib/api"
 import type { CFDNSRecord, CFDomain, CFDomainsResponse, Host, Node, NodeDomain } from "@/lib/types"
@@ -123,7 +124,7 @@ type Props = {
   onChange: (hosts: HostDraft[]) => void
   errors: Record<string, string>
   onClearError: (key: string) => void
-  protocol: "anytls" | "shadowsocks"
+  protocol: InboundProtocol
   /** 新加一条时的默认端口。 */
   defaultPort: number | ""
   /** AnyTLS 客户端该连的端口（节点 TLS 入口）。 */
@@ -180,7 +181,7 @@ export function HostsEditor(props: Props) {
         <PlusIcon data-icon="inline-start" />
         添加接入地址
       </Button>
-      {protocol === "anytls" && hosts.length > 1 ? (
+      {(protocol === "anytls" || protocol === "nyx") && hosts.length > 1 ? (
         <p className="text-xs text-muted-foreground">同一条线路的多个接入地址共用用户和限速，订阅里各显示一条。</p>
       ) : null}
     </div>
@@ -206,7 +207,7 @@ function HostCard({
   const onAuthError = useAuthErrorHandler()
   const [dnsOpen, setDnsOpen] = React.useState(false)
   const [locating, setLocating] = React.useState(false)
-  const anytls = protocol === "anytls"
+  const anytls = protocol === "anytls" || protocol === "nyx"
   const preview = subName({ ...h, address: h.address.trim() || "（未填地址）" }, rate, tag)
   const addressError = errors[`${h.key}.address`]
   const portError = errors[`${h.key}.port`]

@@ -101,7 +101,7 @@ export interface NodesResponse {
 
 // ── Inbound types ────────────────────────────────────────────────
 
-export type InboundProtocol = "anytls" | "shadowsocks";
+export type InboundProtocol = "anytls" | "nyx" | "shadowsocks" | "tsubasa";
 
 export interface Inbound {
   id: string;
