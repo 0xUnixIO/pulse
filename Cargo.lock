@@ -3508,7 +3508,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "tunnel-proto"
 version = "0.2.1"
-source = "git+https://github.com/0xUnixIO/tunnel-proto?rev=5bbb18b#5bbb18b72fc35f16107e24a460d46992008099d4"
+source = "git+https://github.com/0xUnixIO/tunnel-proto?rev=aef525f#aef525f322494b37673b86f40f3bcfeb021f361f"
 dependencies = [
  "argon2",
  "aws-lc-rs",

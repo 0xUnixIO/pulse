@@ -795,3 +795,89 @@ async fn certificate_swap_keeps_existing_connections() {
     // 换证书前建立的那条连接还在；刚才握手成功的那条服务端还在等认证，也算
     assert_eq!(listeners[0].connections, 2);
 }
+
+fn tsubasa_config(revision: u64, port: u16, key: &str, users: &[&str]) -> NodeConfig {
+    NodeConfig {
+        revision,
+        listeners: vec![Listener {
+            tag: "ts".into(),
+            port,
+            bind: localhost(),
+            trusted_proxies: vec![],
+            forwarders: vec![],
+            kind: ListenerKind::Tsubasa { inbound: "ts".into() },
+        }],
+        inbounds: vec![Inbound {
+            tag: "ts".into(),
+            protocol: Protocol::Tsubasa { key: key.into(), fec: true, harq: true, obfs: false, pq: false },
+            weight: 1.0,
+            user_speed: None,
+            user_burst: None,
+        }],
+        users: users
+            .iter()
+            .map(|name| User {
+                name: name.to_string(),
+                limits: UserLimits::default(),
+                access: vec![Access { inbound: "ts".into(), secret: format!("pw-{name}") }],
+            })
+            .collect(),
+        limits: NodeLimits::default(),
+        certificates: vec![],
+    }
+}
+
+async fn tsubasa_connect(port: u16, key: &str) -> std::io::Result<tunnel_proto::tsubasa::session::TsubasaClient> {
+    let mut cfg = tunnel_proto::tsubasa::session::TsubasaConfig::from_password(key);
+    cfg.pq = false;
+    cfg.calibrate = false;
+    tunnel_proto::tsubasa::session::TsubasaClient::connect(SocketAddr::from(([127, 0, 0, 1], port)), cfg).await
+}
+
+/// 经隧道发一个 UDP 包给回显服务，返回回包的载荷（去掉地址头）；超时为 None。
+async fn tsubasa_echo(c: &tunnel_proto::tsubasa::session::TsubasaClient, echo: SocketAddr, msg: &[u8], wait: Duration) -> Option<Vec<u8>> {
+    let mut pkt = socks_addr(echo);
+    pkt.extend_from_slice(msg);
+    c.send(&pkt).await.ok()?;
+    let reply = timeout(wait, c.recv()).await.ok()?.ok()?;
+    let head = socks_addr(echo).len();
+    Some(reply[head..].to_vec())
+}
+
+#[tokio::test]
+async fn tsubasa_key_change_replaces_listener() {
+    let env = env(false);
+    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let echo = echo_udp().await;
+
+    env.core.apply(&tsubasa_config(1, port, "key-one", &["alice"])).unwrap();
+    let first = tsubasa_connect(port, "key-one").await.unwrap();
+    assert_eq!(tsubasa_echo(&first, echo, b"hi", T).await.as_deref(), Some(&b"hi"[..]));
+
+    // 只改用户：监听不换，已有会话不断
+    env.core.apply(&tsubasa_config(2, port, "key-one", &["alice", "bob"])).unwrap();
+    assert_eq!(tsubasa_echo(&first, echo, b"same key", T).await.as_deref(), Some(&b"same key"[..]));
+
+    // 换密钥：旧会话立即作废，旧密钥握不上手，新密钥可用
+    env.core.apply(&tsubasa_config(3, port, "key-two", &["alice", "bob"])).unwrap();
+    assert_eq!(tsubasa_echo(&first, echo, b"stale", Duration::from_secs(1)).await, None, "old session must die with the old key");
+    let stale = timeout(Duration::from_millis(1500), tsubasa_connect(port, "key-one")).await;
+    assert!(!matches!(stale, Ok(Ok(_))), "old key must not handshake any more");
+    let second = tsubasa_connect(port, "key-two").await.unwrap();
+    assert_eq!(tsubasa_echo(&second, echo, b"new key", T).await.as_deref(), Some(&b"new key"[..]));
+
+    // 删掉入站：端口放开，能被别人绑定
+    let mut cfg = tsubasa_config(4, port, "key-two", &[]);
+    cfg.listeners.clear();
+    cfg.inbounds.clear();
+    env.core.apply(&cfg).unwrap();
+    let mut freed = false;
+    for _ in 0..50 {
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(freed, "udp port {port} still held after the inbound was removed");
+}

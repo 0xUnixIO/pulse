@@ -34,7 +34,6 @@ use tunnel_proto::anytls::padding::Scheme;
 use tunnel_proto::anytls::server::Options as AnytlsOptions;
 use tunnel_proto::nyx::ReplayCache as NyxReplayCache;
 use tunnel_proto::ss;
-use tunnel_proto::tsubasa::session::TsubasaConfig;
 
 use crate::entry::tls::{CertSet, CertStore};
 
@@ -46,7 +45,7 @@ use entry::{Action, EntryCtx, Kind, Port, PortSpec, Routes, Upstream};
 use inbound::anytls::AnytlsInbound;
 use inbound::nyx::NyxInbound;
 use inbound::shadowsocks::SsInbound;
-use inbound::tsubasa::TsubasaInbound;
+use inbound::tsubasa::{TsubasaInbound, TsubasaSpec};
 use outbound::Egress;
 use relay::LineCounters;
 use state::{Inbound, Shared, Tuning};
@@ -218,6 +217,7 @@ impl Core {
         }
 
         // 2. 入站表。
+        let old_inbounds = self.ctx.shared.inbounds.load();
         let mut inbounds: HashMap<Arc<str>, Inbound> = HashMap::new();
         for (tag, def) in &defs {
             let tag: Arc<str> = (*tag).into();
@@ -237,9 +237,14 @@ impl Core {
                     let ib = SsInbound::new(*method, key, users).map_err(|e| invalid(format!("inbound {tag}: {e}")))?;
                     Inbound::Shadowsocks(Arc::new(ib))
                 }
-                InboundKind::Tsubasa(cfg) => {
+                InboundKind::Tsubasa(spec) => {
                     let account = mine.next().map(|c| accounts[&(c.user.clone(), c.inbound.clone())].account.clone());
-                    Inbound::Tsubasa(Arc::new(TsubasaInbound { cfg: cfg.clone(), account }))
+                    // 参数没变就沿用上次派生的配置，免得每次下发都重跑 Argon2id
+                    let cfg = match old_inbounds.get(&tag) {
+                        Some(Inbound::Tsubasa(old)) if old.spec == *spec => old.cfg.clone(),
+                        _ => spec.config(),
+                    };
+                    Inbound::Tsubasa(Arc::new(TsubasaInbound { spec: spec.clone(), cfg, account }))
                 }
             };
             inbounds.insert(tag, inbound);
@@ -320,6 +325,7 @@ impl Core {
                         spec: ArcSwap::from_pointee(PortSpec { trusted: l.trusted, forwarders: l.forwarders, kind: l.kind, generation, line }),
                         stop,
                         udp: Mutex::new(None),
+                        tsubasa: Mutex::new(None),
                     });
                     if let Some(tcp) = new_tcp.remove(&l.key) {
                         match TcpListener::from_std(tcp) {
@@ -338,15 +344,17 @@ impl Core {
                 {
                     tracing::error!("端口 {} 的 UDP 无法启动: {e}", l.key.1);
                 }
+                inbound::tsubasa::halt(&port.tsubasa);
             } else if let Some(tag) = tsubasa_tag {
-                let mut udp_guard = port.udp.lock();
-                if udp_guard.is_none() {
-                    let t_stop = port.stop.child_token();
-                    *udp_guard = Some(t_stop.clone());
-                    tokio::spawn(inbound::tsubasa::run(l.key.0, l.key.1, tag, shared.clone(), t_stop));
+                if let Some(stop) = port.udp.lock().take() {
+                    stop.cancel();
                 }
-            } else if let Some(stop) = port.udp.lock().take() {
-                stop.cancel();
+                inbound::tsubasa::ensure(&port.tsubasa, &port.stop, l.key.0, l.key.1, tag, shared);
+            } else {
+                if let Some(stop) = port.udp.lock().take() {
+                    stop.cancel();
+                }
+                inbound::tsubasa::halt(&port.tsubasa);
             }
             ports.insert(l.key, port);
         }
@@ -457,7 +465,7 @@ enum InboundKind {
     Anytls(Scheme),
     Nyx { header_name: String },
     Shadowsocks { method: ss::Method, key: String },
-    Tsubasa(TsubasaConfig),
+    Tsubasa(TsubasaSpec),
 }
 
 struct InboundDef {
@@ -495,12 +503,7 @@ fn compile_inbounds(list: &[api::Inbound]) -> Result<HashMap<&str, InboundDef>, 
                 if key.is_empty() {
                     return Err(invalid(format!("inbound {}: tsubasa key cannot be empty", ib.tag)));
                 }
-                let mut cfg = TsubasaConfig::from_password(key);
-                cfg.fec = *fec;
-                cfg.harq = *harq;
-                cfg.obfs = *obfs;
-                cfg.pq = *pq;
-                InboundKind::Tsubasa(cfg)
+                InboundKind::Tsubasa(TsubasaSpec { key: key.clone(), fec: *fec, harq: *harq, obfs: *obfs, pq: *pq })
             }
         };
         let limits =

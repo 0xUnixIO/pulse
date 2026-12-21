@@ -121,6 +121,7 @@ pub(crate) struct Port {
     pub spec: ArcSwap<PortSpec>,
     pub stop: CancellationToken,
     pub udp: Mutex<Option<CancellationToken>>,
+    pub tsubasa: Mutex<Option<crate::inbound::tsubasa::TsubasaRun>>,
 }
 
 /// 未指定地址时监听双栈 `[::]`，机器没有 IPv6 时退回 `0.0.0.0`。

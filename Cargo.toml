@@ -10,7 +10,7 @@ publish = false
 
 [workspace.dependencies]
 pulse-api = { path = "crates/api" }
-tunnel-proto = { git = "https://github.com/0xUnixIO/tunnel-proto", rev = "5bbb18b" }
+tunnel-proto = { git = "https://github.com/0xUnixIO/tunnel-proto", rev = "aef525f" }
 pulse-core = { path = "crates/core" }
 tikv-jemallocator = { version = "0.8.0", features = ["background_threads"] }
 pulse-link = { path = "crates/link" }
