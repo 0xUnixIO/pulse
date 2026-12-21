@@ -157,14 +157,7 @@ async fn handle_session(stream: TsubasaServerStream, inbound: Arc<TsubasaInbound
     }
 }
 
-async fn handle_stream(
-    stream: TsubasaStream,
-    target: Target,
-    source: SocketAddr,
-    inbound: Arc<TsubasaInbound>,
-    shared: Arc<Shared>,
-    stop: CancellationToken,
-) {
+async fn handle_stream(stream: TsubasaStream, target: Target, source: SocketAddr, inbound: Arc<TsubasaInbound>, shared: Arc<Shared>, stop: CancellationToken) {
     let lease = match &inbound.account {
         Some(acc) => match acc.admit(source.ip()) {
             Ok(l) => Some(l),
