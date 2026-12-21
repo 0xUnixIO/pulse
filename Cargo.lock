@@ -1951,7 +1951,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-api"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ipnet",
  "serde",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -1995,7 +1995,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-link"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "pulse-api",
  "rcgen",
@@ -2010,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-node"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-panel"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
