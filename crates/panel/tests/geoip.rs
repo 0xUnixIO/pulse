@@ -204,7 +204,15 @@ async fn download_lookup_and_nodes() {
     let (s, v) = app.call(Method::POST, "/v1/system/geoip/download", None).await;
     assert_eq!((s, v["ok"].as_bool()), (StatusCode::OK, Some(true)));
     assert_eq!(wait_download(&app).await["db_ready"], true);
-    let last = pulse_panel::model::settings::get_or_empty(&app.db.pool, "maxmind_last_download").await.unwrap();
+    // 下载时间在 downloading() 变回假之后才写入，稍等一下
+    let mut last = String::new();
+    for _ in 0..100 {
+        last = pulse_panel::model::settings::get_or_empty(&app.db.pool, "maxmind_last_download").await.unwrap();
+        if !last.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(pulse_panel::time::parse(&last).is_some(), "{last}");
 
     let (s, v) = app.get("/v1/system/geoip/lookup?host=1.2.3.4").await;
