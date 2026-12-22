@@ -105,7 +105,7 @@ where
     };
     if let Some(v) = uot::detect(&target) {
         if writer.accept().await.is_ok() {
-            crate::inbound::uot::serve(s, v, lease, source, shared).await;
+            crate::inbound::uot::serve(s, writer, v, lease, source, shared).await;
         }
         return;
     }

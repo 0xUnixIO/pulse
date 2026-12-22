@@ -10,7 +10,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
 use pulse_api::report::{Network, Outcome};
 use tokio::net::UdpSocket;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
+use tokio_util::sync::CancellationToken;
 use tunnel_proto::addr::Target;
 
 use crate::outbound::{DialError, canonical_addr, udp_dest};
@@ -20,6 +21,8 @@ use crate::users::{Account, Dir, Lease};
 
 /// 下行数据报前面留给协议头的空位，够放下各协议中最长的头。
 pub(crate) const HEADROOM: usize = tunnel_proto::anytls::HEADER + tunnel_proto::uot::MAX_IP_HEADER;
+/// 会话结束后，正在写的那一包最多再等这么久；还写不完说明客户端已经不收了。
+const LAST_SEND: Duration = Duration::from_secs(10);
 const MAX_UDP: usize = u16::MAX as usize;
 
 /// 从客户端收数据报。
@@ -58,9 +61,13 @@ pub(crate) async fn relay(mut source: impl Source, sink: impl Sink, fixed: Optio
             }
         }
     };
+    let stop = CancellationToken::new();
     let down = async {
         loop {
-            let Ok((packet, from)) = recv(&out).await else { return };
+            let (packet, from) = tokio::select! {
+                r = recv(&out) => match r { Ok(p) => p, Err(_) => return },
+                _ = stop.cancelled() => return,
+            };
             let from = canonical_addr(from);
             let len = packet.len() - HEADROOM;
             nic.udp_rx(len, from);
@@ -68,18 +75,26 @@ pub(crate) async fn relay(mut source: impl Source, sink: impl Sink, fixed: Optio
                 continue;
             }
             act.touch();
-            lease.charge(Dir::Down, len).await;
-            if sink.send(from, packet).await.is_err() {
-                return;
+            tokio::select! {
+                _ = lease.charge(Dir::Down, len) => {}
+                _ = stop.cancelled() => return,
+            }
+            // 客户端的一条连接上可能还有别的流，写到一半停下会毁掉整条连接，所以会话结束时先把这一包写完
+            tokio::select! {
+                r = sink.send(from, packet) => if r.is_err() { return },
+                _ = async { stop.cancelled().await; sleep(LAST_SEND).await } => return,
             }
         }
     };
+    tokio::pin!(down);
     tokio::select! {
+        _ = &mut down => return,
         _ = up => {}
-        _ = down => {}
         _ = act.idle(idle) => {}
         _ = lease.ended() => {}
     }
+    stop.cancel();
+    down.await;
 }
 
 /// 有包可读时才分配缓冲；前 [`HEADROOM`] 字节留给包头。

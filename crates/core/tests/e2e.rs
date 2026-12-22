@@ -910,3 +910,125 @@ async fn tsubasa_udp_is_relayed_and_billed_to_the_user() {
     }
     panic!("UDP 会话没有回收");
 }
+
+/// UDP 流结束时，回包可能正写到一半：客户端暂时没在收。同一条连接上的其他流不能因此断掉。
+#[tokio::test]
+async fn ending_a_udp_stream_mid_write_keeps_the_connection() {
+    let env = env(false);
+    let port = free_port();
+    env.core.apply(&anytls_config(port, &[("alice", "pw")])).unwrap();
+    let (udp, tcp) = (echo_udp().await, echo_tcp().await);
+    let c = anytls_login(&env, port, "pw").await;
+    let (mut r, mut w) = tokio::io::split(c);
+
+    let magic = b"sp.v2.udp-over-tcp.arpa";
+    let mut open = vec![3, magic.len() as u8];
+    open.extend(magic);
+    open.extend([0, 0, 1]);
+    open.extend(socks_addr(udp));
+    w.write_all(&frame(1, 1, b"")).await.unwrap();
+    w.write_all(&frame(2, 1, &open)).await.unwrap();
+    // 只发不收，直到回包把连接的缓冲塞满
+    let mut pkt = 8000u16.to_be_bytes().to_vec();
+    pkt.resize(8002, 7);
+    for _ in 0..2500 {
+        w.write_all(&frame(2, 1, &pkt)).await.unwrap();
+    }
+    w.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.write_all(&frame(3, 1, b"")).await.unwrap();
+    w.write_all(&frame(1, 3, b"")).await.unwrap();
+    let mut data = socks_addr(tcp);
+    data.extend(b"still here");
+    w.write_all(&frame(2, 3, &data)).await.unwrap();
+    w.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut got = Vec::new();
+    while got.len() < 10 {
+        let (cmd, sid, d) = next_stream_frame(&mut r).await;
+        if (cmd, sid) == (2, 3) {
+            got.extend(d);
+        }
+    }
+    assert_eq!(got, b"still here");
+}
+
+#[tokio::test]
+async fn nyx_carries_udp_next_to_tcp() {
+    use tunnel_proto::addr::{SOCKS, Target};
+    use tunnel_proto::nyx::{FLAG_FIN, HandshakeConfig, PaddingPolicy, session::NyxSession};
+    use tunnel_proto::uot;
+
+    let env = env(false);
+    let port = free_port();
+    let mut cfg = anytls_config(port, &[("alice", "pw")]);
+    cfg.inbounds[0].protocol = Protocol::Nyx { header_name: None };
+    cfg.listeners[0].kind = ListenerKind::Tls { routes: vec![Route { sni: vec![SNI.into()], action: Action::Nyx { inbound: "at".into() } }], default: None };
+    env.core.apply(&cfg).unwrap();
+    let (udp, tcp) = (echo_udp().await, echo_tcp().await);
+
+    let tls = tls_connect(&env, port, SNI).await;
+    let mut ex = [0u8; 32];
+    tls.get_ref().1.export_keying_material(&mut ex, b"EXPORTER-nyx-channel-binding", None).unwrap();
+    let hs = HandshakeConfig { host: SNI, path: "/api/v1/events", header_name: "X-Request-Id" };
+    let (mut r, mut w) = NyxSession::connect(tls, b"pw", &ex, &hs, PaddingPolicy::default()).await.unwrap().into_split();
+
+    // 流 1 固定目标，流 2 每个包带目标，流 3 是 TCP
+    let magic = Target::domain("sp.v2.udp-over-tcp.arpa", 0).unwrap();
+    let to = Target::from(udp);
+    for (id, connect) in [(1u32, 1u8), (2, 0)] {
+        let mut b = bytes::BytesMut::new();
+        tunnel_proto::addr::write(&mut b, &magic, SOCKS);
+        b.extend_from_slice(&[connect]);
+        tunnel_proto::addr::write(&mut b, &to, SOCKS);
+        for len in [5usize, 1200] {
+            uot::put_packet_header(&mut b, (connect == 0).then_some(&to), len as u16);
+            b.extend_from_slice(&vec![id as u8; len]);
+        }
+        w.send_data(id, &b).await.unwrap();
+    }
+    let mut b = bytes::BytesMut::new();
+    tunnel_proto::addr::write(&mut b, &Target::from(tcp), SOCKS);
+    b.extend_from_slice(b"hello");
+    w.send_data(3, &b).await.unwrap();
+    w.flush().await.unwrap();
+
+    let head = 1 + 4 + 2;
+    let want = [0, 2 * 2 + 1205, 2 * (2 + head) + 1205, 5];
+    let mut got: [Vec<u8>; 4] = Default::default();
+    while (1..4).any(|i| got[i].len() < want[i]) {
+        let f = timeout(T, r.recv()).await.expect("等回包超时").unwrap();
+        got[f.stream_id as usize].extend_from_slice(f.payload);
+    }
+    for (id, fixed) in [(1usize, Some(&to)), (2, None)] {
+        let mut s = &got[id][..];
+        let mut lens = Vec::new();
+        for _ in 0..2 {
+            let mut p = Vec::new();
+            let from = uot::read_packet(&mut s, fixed, &mut p).await.unwrap();
+            assert_eq!(from.as_ref(), fixed.is_none().then_some(&to));
+            assert!(p.iter().all(|&x| x == id as u8));
+            lens.push(p.len());
+        }
+        lens.sort_unstable();
+        assert_eq!(lens, [5, 1200]);
+    }
+    assert_eq!(got[3], b"hello");
+    let alice = env.core.usage().accounts.into_iter().find(|a| a.user == "alice").unwrap();
+    assert_eq!((alice.up, alice.down), (2 * 1205 + 5, 2 * 1205 + 5));
+
+    // 关掉一条 UDP 流，节点回一个结束帧，另一条照常
+    w.send_fin(1).await.unwrap();
+    let mut one = Vec::new();
+    uot::put_packet_header(&mut one, Some(&to), 3);
+    one.extend_from_slice(b"end");
+    w.send_data(2, &one).await.unwrap();
+    w.flush().await.unwrap();
+    let (mut fin, mut echoed) = (false, false);
+    while !(fin && echoed) {
+        let f = timeout(T, r.recv()).await.expect("等结束帧超时").unwrap();
+        fin |= f.stream_id == 1 && f.flags == FLAG_FIN;
+        echoed |= f.stream_id == 2 && f.payload.ends_with(b"end");
+    }
+}

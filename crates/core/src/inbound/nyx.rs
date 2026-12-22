@@ -14,12 +14,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{sleep, timeout};
 use tunnel_proto::addr::{self, SOCKS};
+use tunnel_proto::anytls::HEADER;
 use tunnel_proto::nyx::session::{NyxSession, NyxWriter};
 use tunnel_proto::nyx::{FLAG_FIN, MAX_HTTP_HEADER_LEN, PaddingPolicy, ReplayCache, current_epoch, verify_http_handshake};
 use tunnel_proto::uot;
 
 use crate::entry::http;
 use crate::entry::prefixed::Prefixed;
+use crate::inbound::uot::StreamSink;
 use crate::nic::{self, MeteredTcp, Owner};
 use crate::outbound::DialError;
 use crate::state::Shared;
@@ -147,6 +149,26 @@ impl AsyncRead for NyxStreamIo {
     }
 }
 
+struct NyxStreamSink<W> {
+    id: u32,
+    writer: Arc<Mutex<NyxWriter<W>>>,
+}
+
+impl<W: AsyncWrite + Unpin + Send> StreamSink for NyxStreamSink<W> {
+    async fn send_prefixed(&self, buf: &mut [u8]) -> io::Result<()> {
+        let mut w = self.writer.lock().await;
+        w.send_data(self.id, &buf[HEADER..]).await.map_err(io::Error::other)?;
+        w.flush().await.map_err(io::Error::other)
+    }
+
+    async fn finish(&self) {
+        let mut w = self.writer.lock().await;
+        if w.send_fin(self.id).await.is_ok() {
+            let _ = w.flush().await;
+        }
+    }
+}
+
 async fn handle_stream<W>(
     stream_id: u32,
     rx: mpsc::Receiver<Bytes>,
@@ -175,8 +197,8 @@ async fn handle_stream<W>(
         }
     };
 
-    if uot::detect(&target).is_some() {
-        let _ = writer.lock().await.send_fin(stream_id).await;
+    if let Some(v) = uot::detect(&target) {
+        crate::inbound::uot::serve(stream_rx, NyxStreamSink { id: stream_id, writer }, v, lease, source, shared).await;
         return;
     }
 
