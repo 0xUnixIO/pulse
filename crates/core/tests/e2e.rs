@@ -885,3 +885,28 @@ async fn tsubasa_key_change_replaces_listener() {
     }
     assert!(freed, "udp port {port} still held after the inbound was removed");
 }
+
+#[tokio::test]
+async fn tsubasa_udp_is_relayed_and_billed_to_the_user() {
+    let env = env(false);
+    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    env.core.apply(&tsubasa_config(1, port, "shared", &["alice"])).unwrap();
+    let echo = echo_udp().await;
+    let mux = tsubasa_connect(port, "pw-alice").await.unwrap();
+    let flow = mux.open_udp(&tunnel_proto::addr::Target::from(echo)).await.unwrap();
+    for msg in [vec![1u8; 7], vec![2; 1200], vec![3; 4000]] {
+        flow.send(&msg).unwrap();
+        assert_eq!(timeout(T, flow.recv()).await.expect("等回包超时").unwrap(), msg);
+    }
+    let alice = env.core.usage().accounts.into_iter().find(|a| a.user == "alice").unwrap();
+    assert_eq!((alice.up, alice.down, alice.connections), (5207, 5207, 1));
+    // 客户端放掉，节点随即回收
+    drop(flow);
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if env.core.usage().accounts.iter().find(|a| a.user == "alice").unwrap().connections == 0 {
+            return;
+        }
+    }
+    panic!("UDP 会话没有回收");
+}

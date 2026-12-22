@@ -1,5 +1,4 @@
-//! Tsubasa 入站（多路复用可靠流）：
-//! 每个已认证的 Tsubasa 会话通过 `TsubasaMux` 承载多条可靠逻辑流，经 `Egress` 转发并按用户账号计量。
+//! Tsubasa 入站：每个已认证的会话通过 `TsubasaMux` 承载多条 TCP 流和 UDP 流，经 `Egress` 转发并按用户账号计量。
 
 use std::collections::HashMap;
 use std::io;
@@ -7,20 +6,22 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use pulse_api::report::{Network, Outcome};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tunnel_proto::addr::Target;
 use tunnel_proto::tsubasa::session::{TsubasaConfig, TsubasaServer, TsubasaServerStream};
-use tunnel_proto::tsubasa::stream::{TsubasaMux, TsubasaStream};
+use tunnel_proto::tsubasa::stream::{TsubasaMux, TsubasaStream, TsubasaUdp};
 
 use crate::nic::{self, MeteredTcp};
 use crate::outbound::DialError;
 use crate::relay::{LineCounters, Meter, relay};
 use crate::state::Shared;
+use crate::udp::{self, HEADROOM};
 use crate::users::Account;
 
 /// 面板下发的 Tsubasa 参数。变了就要换掉监听（PSK、混淆等在绑定时固定）。
@@ -175,7 +176,8 @@ async fn run(
 async fn handle_session(stream: TsubasaServerStream, inbound: Arc<TsubasaInbound>, shared: Arc<Shared>, stop: CancellationToken) {
     let source = stream.peer_addr();
     let account = inbound.account_for(stream.user_id());
-    let (_mux, mut rx_streams) = TsubasaMux::from_server(stream);
+    let (mux, mut rx_streams) = TsubasaMux::from_server(stream);
+    let udp_flows = Arc::new(Semaphore::new(shared.tuning.load().udp_sessions_per_user as usize));
 
     loop {
         let (target, stream) = tokio::select! {
@@ -183,6 +185,23 @@ async fn handle_session(stream: TsubasaServerStream, inbound: Arc<TsubasaInbound
             s = rx_streams.recv() => match s {
                 Some(v) => v,
                 None => break,
+            },
+            u = mux.accept_udp() => {
+                let Some((target, flow)) = u else { break };
+                // 没有账号可记，或超出上限：放掉，客户端那头随即关闭
+                if let Some(acc) = account.clone()
+                    && let Ok(permit) = udp_flows.clone().try_acquire_owned()
+                {
+                    let (shared, stop) = (shared.clone(), stop.clone());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        tokio::select! {
+                            _ = serve_udp(flow, target, source, acc, shared) => {}
+                            _ = stop.cancelled() => {}
+                        }
+                    });
+                }
+                continue;
             }
         };
         let account_c = account.clone();
@@ -230,5 +249,30 @@ async fn handle_stream(stream: TsubasaStream, target: Target, source: SocketAddr
                 shared.access.record(acc, Network::Tcp, source, target.to_string(), None, outcome);
             }
         }
+    }
+}
+
+async fn serve_udp(flow: TsubasaUdp, target: Target, source: SocketAddr, account: Arc<Account>, shared: Arc<Shared>) {
+    let Ok(_permit) = shared.udp_sessions.clone().try_acquire_owned() else { return };
+    let lease = match account.admit(source.ip()) {
+        Ok(l) => l,
+        Err(e) => {
+            shared.access.record(&account, Network::Udp, source, target.to_string(), None, Outcome::Rejected(e.to_string()));
+            return;
+        }
+    };
+    let idle = shared.tuning.load().udp_idle;
+    udp::relay(&flow, &flow, Some(target), &lease, source, idle, &shared).await;
+}
+
+impl udp::Source for &TsubasaUdp {
+    async fn recv(&mut self) -> Option<(Option<Target>, Bytes)> {
+        TsubasaUdp::recv(self).await.map(|d| (None, d))
+    }
+}
+
+impl udp::Sink for &TsubasaUdp {
+    async fn send(&self, _from: SocketAddr, packet: BytesMut) -> io::Result<()> {
+        TsubasaUdp::send(self, &packet[HEADROOM..])
     }
 }

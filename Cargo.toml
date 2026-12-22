@@ -5,12 +5,12 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-version = "0.4.7"
+version = "0.4.8"
 publish = false
 
 [workspace.dependencies]
 pulse-api = { path = "crates/api" }
-tunnel-proto = { git = "https://github.com/0xUnixIO/tunnel-proto", tag = "v0.2.4" }
+tunnel-proto = { git = "https://github.com/0xUnixIO/tunnel-proto", tag = "v0.3.0" }
 pulse-core = { path = "crates/core" }
 tikv-jemallocator = { version = "0.8.0", features = ["background_threads"] }
 pulse-link = { path = "crates/link" }

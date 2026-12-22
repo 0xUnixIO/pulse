@@ -20,12 +20,12 @@ use tunnel_proto::addr::Target;
 use tunnel_proto::ss::{ReplayWindow, UdpReply, UdpRequest};
 
 use super::shadowsocks::SsInbound;
-use super::uot::{Resolved, recv};
-use crate::outbound::{canonical_addr, udp_dest};
+use crate::nic::NicCounters;
+use crate::outbound::canonical_addr;
 use crate::proxy_protocol::{self, Parsed};
-use crate::relay::Activity;
 use crate::state::Shared;
-use crate::users::{Account, Dir, Lease};
+use crate::udp::{self, HEADROOM};
+use crate::users::Account;
 
 /// 每个会话排队等待发出的包数，超出就丢（UDP 本来就允许丢包）。
 const QUEUE: usize = 128;
@@ -163,7 +163,6 @@ fn open(
     }
     let permit = shared.udp_sessions.clone().try_acquire_owned().ok()?;
     let lease = account.admit(source.ip()).ok()?;
-    let out = shared.egress.udp_socket().ok()?;
 
     let (tx, rx) = mpsc::channel(QUEUE);
     let session = Arc::new(Session { account, peer: Mutex::new(peer), window: Mutex::new(ReplayWindow::default()), tx });
@@ -177,7 +176,12 @@ fn open(
     let (table, sock, shared, stop, s) = (table.clone(), sock.clone(), shared.clone(), stop.clone(), session.clone());
     tokio::spawn(async move {
         let _permit = permit;
-        pump(&s, rx, out, &sock, reply, &lease, source, &shared, &stop).await;
+        let down = Down { session: &s, sock: &sock, reply, nic: &lease.account().counters.nic };
+        let idle = shared.tuning.load().udp_idle;
+        tokio::select! {
+            _ = udp::relay(rx, down, None, &lease, source, idle, &shared) => {}
+            _ = stop.cancelled() => {}
+        }
         let mut t = table.lock();
         if t.sessions.get(&id).is_some_and(|x| Arc::ptr_eq(x, &s)) {
             t.sessions.remove(&id);
@@ -192,58 +196,29 @@ fn open(
     Some(session)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn pump(
-    session: &Session,
-    mut rx: mpsc::Receiver<(Target, Bytes)>,
-    out: UdpSocket,
-    sock: &UdpSocket,
+impl udp::Source for mpsc::Receiver<(Target, Bytes)> {
+    async fn recv(&mut self) -> Option<(Option<Target>, Bytes)> {
+        mpsc::Receiver::recv(self).await.map(|(t, d)| (Some(t), d))
+    }
+}
+
+struct Down<'a> {
+    session: &'a Session,
+    sock: &'a UdpSocket,
     reply: UdpReply,
-    lease: &Lease,
-    source: SocketAddr,
-    shared: &Shared,
-    stop: &CancellationToken,
-) {
-    let v6 = out.local_addr().is_ok_and(|a| a.is_ipv6());
-    let act = Activity::new();
-    let mut names = Resolved::default();
-    let nic = &lease.account().counters.nic;
-    let up = async {
-        while let Some((target, payload)) = rx.recv().await {
-            act.touch();
-            let Some(to) = names.get(&target, shared, lease.account(), source).await else { continue };
-            lease.charge(Dir::Up, payload.len()).await;
-            if out.send_to(&payload, udp_dest(v6, to)).await.is_ok() {
-                nic.udp_tx(payload.len(), to);
-            }
+    nic: &'a NicCounters,
+}
+
+impl udp::Sink for Down<'_> {
+    async fn send(&self, from: SocketAddr, packet: BytesMut) -> io::Result<()> {
+        let mut wire = BytesMut::new();
+        self.reply.encode(&Target::from(from), &packet[HEADROOM..], &mut wire);
+        let peer = *self.session.peer.lock();
+        // 发不出去只丢这一个包，客户端可能换了地址再来
+        if let Ok(n) = self.sock.send_to(&wire, peer).await {
+            self.nic.udp_tx(n, canonical_addr(peer));
         }
-    };
-    let down = async {
-        let mut packet = BytesMut::new();
-        loop {
-            let Ok((buf, from)) = recv(&out).await else { return };
-            let from = canonical_addr(from);
-            nic.udp_rx(buf.len() - super::uot::DOWN_HEADROOM, from);
-            if shared.egress.is_blocked(from.ip()) {
-                continue;
-            }
-            act.touch();
-            let payload = &buf[super::uot::DOWN_HEADROOM..];
-            lease.charge(Dir::Down, payload.len()).await;
-            reply.encode(&Target::from(from), payload, &mut packet);
-            let peer = *session.peer.lock();
-            if let Ok(n) = sock.send_to(&packet, peer).await {
-                nic.udp_tx(n, canonical_addr(peer));
-            }
-        }
-    };
-    let idle = shared.tuning.load().udp_idle;
-    tokio::select! {
-        _ = up => {}
-        _ = down => {}
-        _ = act.idle(idle) => {}
-        _ = lease.ended() => {}
-        _ = stop.cancelled() => {}
+        Ok(())
     }
 }
 

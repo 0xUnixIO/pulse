@@ -12,6 +12,7 @@ pub mod proxy_protocol;
 mod relay;
 mod sni;
 mod state;
+mod udp;
 mod users;
 
 use std::collections::{HashMap, HashSet};
