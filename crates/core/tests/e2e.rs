@@ -116,7 +116,7 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> (u8, u32, Vec<u8>) {
     let mut h = [0u8; 7];
     timeout(T, r.read_exact(&mut h)).await.expect("等帧超时").unwrap();
     let mut d = vec![0u8; u16::from_be_bytes([h[5], h[6]]) as usize];
-    r.read_exact(&mut d).await.unwrap();
+    timeout(T, r.read_exact(&mut d)).await.expect("等帧内容超时").unwrap();
     (h[0], u32::from_be_bytes([h[1], h[2], h[3], h[4]]), d)
 }
 
@@ -954,6 +954,43 @@ async fn ending_a_udp_stream_mid_write_keeps_the_connection() {
     assert_eq!(got, b"still here");
 }
 
+/// 用户被踢后，Nyx 上正在进行的下载要停，不能一直传到完。
+#[tokio::test]
+async fn kicking_a_user_stops_nyx_downloads() {
+    use tunnel_proto::addr::{SOCKS, Target};
+    use tunnel_proto::nyx::{HandshakeConfig, PaddingPolicy, session::NyxSession};
+
+    let env = env(false);
+    let port = free_port();
+    let mut cfg = anytls_config(port, &[("alice", "pw")]);
+    cfg.inbounds[0].protocol = Protocol::Nyx { header_name: None };
+    cfg.listeners[0].kind = ListenerKind::Tls { routes: vec![Route { sni: vec![SNI.into()], action: Action::Nyx { inbound: "at".into() } }], default: None };
+    env.core.apply(&cfg).unwrap();
+    let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let to = Target::from(source.local_addr().unwrap());
+    let (stopped, wait) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut c, _) = source.accept().await.unwrap();
+        while c.write_all(&[7; 1024]).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = stopped.send(());
+    });
+    let tls = tls_connect(&env, port, SNI).await;
+    let mut ex = [0u8; 32];
+    tls.get_ref().1.export_keying_material(&mut ex, b"EXPORTER-nyx-channel-binding", None).unwrap();
+    let hs = HandshakeConfig { host: SNI, path: "/api/v1/events", header_name: "X-Request-Id" };
+    let (mut r, mut w) = NyxSession::connect(tls, b"pw", &ex, &hs, PaddingPolicy::default()).await.unwrap().into_split();
+    let mut b = bytes::BytesMut::new();
+    tunnel_proto::addr::write(&mut b, &to, SOCKS);
+    w.send_data(1, &b).await.unwrap();
+    w.flush().await.unwrap();
+    assert!(!timeout(T, r.recv()).await.unwrap().unwrap().payload.is_empty());
+    tokio::spawn(async move { while r.recv().await.is_ok() {} });
+    env.core.kick(&["alice".into()]);
+    timeout(T, wait).await.expect("被踢后下载还在继续").unwrap();
+}
+
 #[tokio::test]
 async fn nyx_carries_udp_next_to_tcp() {
     use tunnel_proto::addr::{SOCKS, Target};
@@ -1031,4 +1068,41 @@ async fn nyx_carries_udp_next_to_tcp() {
         fin |= f.stream_id == 1 && f.flags == FLAG_FIN;
         echoed |= f.stream_id == 2 && f.payload.ends_with(b"end");
     }
+}
+
+/// 下载到一半关掉一条 TCP 流（比如关网页），同一条连接上的其他流不能断。
+#[tokio::test]
+async fn closing_a_download_mid_write_keeps_the_connection() {
+    let env = env(false);
+    let port = free_port();
+    env.core.apply(&anytls_config(port, &[("alice", "pw")])).unwrap();
+    let tcp = echo_tcp().await;
+    let flood = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flood_addr = flood.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut c, _) = flood.accept().await.unwrap();
+        while c.write_all(&[7; 65536]).await.is_ok() {}
+    });
+    let c = anytls_login(&env, port, "pw").await;
+    let (mut r, mut w) = tokio::io::split(c);
+    w.write_all(&frame(1, 1, b"")).await.unwrap();
+    w.write_all(&frame(2, 1, &socks_addr(flood_addr))).await.unwrap();
+    w.flush().await.unwrap();
+    // 不收，直到下载把连接的缓冲塞满
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    w.write_all(&frame(3, 1, b"")).await.unwrap();
+    w.write_all(&frame(1, 3, b"")).await.unwrap();
+    let mut data = socks_addr(tcp);
+    data.extend(b"still here");
+    w.write_all(&frame(2, 3, &data)).await.unwrap();
+    w.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut got = Vec::new();
+    while got.len() < 10 {
+        let (cmd, sid, d) = next_stream_frame(&mut r).await;
+        if (cmd, sid) == (2, 3) {
+            got.extend(d);
+        }
+    }
+    assert_eq!(got, b"still here");
 }

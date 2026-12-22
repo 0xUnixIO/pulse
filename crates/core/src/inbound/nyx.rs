@@ -179,11 +179,12 @@ async fn handle_stream<W>(
 ) where
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let sink = NyxStreamSink { id: stream_id, writer };
     let mut stream_rx = NyxStreamIo { rx, pending: Bytes::new(), eof: false };
     let target = match timeout(Duration::from_secs(10), addr::read(&mut stream_rx, SOCKS)).await {
         Ok(Ok(t)) => t,
         _ => {
-            let _ = writer.lock().await.send_fin(stream_id).await;
+            sink.finish().await;
             return;
         }
     };
@@ -192,27 +193,27 @@ async fn handle_stream<W>(
         Ok(l) => l,
         Err(e) => {
             shared.access.record(&account, Network::Tcp, source, target.to_string(), None, Outcome::Rejected(e.to_string()));
-            let _ = writer.lock().await.send_fin(stream_id).await;
+            sink.finish().await;
             return;
         }
     };
 
     if let Some(v) = uot::detect(&target) {
-        crate::inbound::uot::serve(stream_rx, NyxStreamSink { id: stream_id, writer }, v, lease, source, shared).await;
+        crate::inbound::uot::serve(stream_rx, sink, v, lease, source, shared).await;
         return;
     }
 
     let mut dial = std::pin::pin!(shared.egress.connect(&target));
     let result = tokio::select! {
         r = &mut dial => r,
-        _ = sleep(Duration::from_secs(10)) => return,
+        _ = sleep(Duration::from_secs(10)) => return sink.finish().await,
     };
 
     let (upstream, remote) = match result {
         Ok(x) => x,
         Err(e) => {
             shared.access.record(&account, Network::Tcp, source, target.to_string(), None, outcome(&e));
-            let _ = writer.lock().await.send_fin(stream_id).await;
+            sink.finish().await;
             return;
         }
     };
@@ -220,7 +221,6 @@ async fn handle_stream<W>(
     shared.access.record(&account, Network::Tcp, source, target.to_string(), Some(remote.ip()), Outcome::Ok);
     let mut upstream = MeteredTcp::new(upstream, nic::owned(&account.counters.nic), &shared.nic);
     let (mut up_r, mut up_w) = tokio::io::split(&mut upstream);
-    let writer_up = writer.clone();
 
     let c2s = async {
         let mut buf = vec![0u8; 16 * 1024];
@@ -246,7 +246,7 @@ async fn handle_stream<W>(
                 Ok(Ok(0)) | Err(_) => break,
                 Ok(Ok(n)) => {
                     lease.charge(Dir::Down, n).await;
-                    let mut w = writer_up.lock().await;
+                    let mut w = sink.writer.lock().await;
                     if w.send_data(stream_id, &buf[..n]).await.is_err() || w.flush().await.is_err() {
                         break;
                     }
@@ -254,10 +254,14 @@ async fn handle_stream<W>(
                 Ok(Err(_)) => break,
             }
         }
-        let _ = writer_up.lock().await.send_fin(stream_id).await;
+        sink.finish().await;
     };
 
-    tokio::join!(c2s, s2c);
+    // 会话结束只会停掉读的一侧，下行要在用户被踢或停用时自己停
+    tokio::select! {
+        _ = async { tokio::join!(c2s, s2c) } => {}
+        _ = lease.ended() => sink.finish().await,
+    }
 }
 
 fn outcome(e: &DialError) -> Outcome {
