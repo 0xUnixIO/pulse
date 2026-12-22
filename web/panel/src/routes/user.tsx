@@ -37,6 +37,7 @@ export default function UserPage() {
 
   const [tab, setTab] = React.useState<Tab>("usage")
   const [composing, setComposing] = React.useState(false)
+  const tabsRef = React.useRef<HTMLDivElement>(null)
 
   const subUrl = subscriptionUrl(token)
   const renewHref = `/shop?sub_token=${encodeURIComponent(token)}`
@@ -81,6 +82,11 @@ export default function UserPage() {
     })
   }
 
+  function openSettings() {
+    setTab("settings")
+    tabsRef.current?.scrollIntoView({ block: "start" })
+  }
+
   function contactSupport() {
     setTab("tickets")
     setComposing(true)
@@ -121,9 +127,9 @@ export default function UserPage() {
         </>
       ) : (
         <>
-          <AccountSummary info={info.data} subUrl={subUrl} renewHref={renewHref} onResetTraffic={resetTraffic} onContactSupport={contactSupport} />
+          <AccountSummary info={info.data} subUrl={subUrl} renewHref={renewHref} onResetTraffic={resetTraffic} onContactSupport={contactSupport} onOpenSettings={openSettings} />
           {info.data.announcements?.length ? <Announcements items={info.data.announcements} /> : null}
-          <Tabs value={tab} onValueChange={(v) => setTab(v as Tab)} className="gap-3">
+          <Tabs ref={tabsRef} value={tab} onValueChange={(v) => setTab(v as Tab)} className="gap-3">
             <TabsList className="w-full group-data-horizontal/tabs:h-10">
               <TabsTrigger value="usage">用量</TabsTrigger>
               <TabsTrigger value="lines">线路</TabsTrigger>

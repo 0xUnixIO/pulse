@@ -1,6 +1,7 @@
-//! 用户的定时任务：按周期（天/周/月/年）重置流量，每分钟检查一次。
+//! 用户的定时任务，每分钟检查一次：按周期（天/周/月/年）重置流量；给用完流量、开了自动重置的用户兜底。
 //!
-//! 流量用完时拿有效期换流量（自动重置）不在这里，由用量入账调用 `domain::users::auto_reset_if_limited`。
+//! 流量用完时拿有效期换流量（自动重置）平时由用量入账触发，但只在跨过额度的那一次。那次失败、面板正好重启，
+//! 或者额度被调低到已用量以下时，由这里补上。
 
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::domain;
 use crate::model::User;
+use crate::model::user::STATUS_LIMITED;
 use crate::state::AppState;
 
 /// 登记本模块的定时任务（用 [`super::every`]）。
@@ -18,7 +20,10 @@ pub fn start(state: &AppState, stop: &CancellationToken) {
     super::every(stop, "reset-traffic", Duration::from_secs(60), Duration::ZERO, move || {
         let state = state.clone();
         async move {
-            reset_due(&state, Utc::now()).await?;
+            // 先按周期重置：同时到期的用户不用扣有效期
+            let due = reset_due(&state, Utc::now()).await;
+            auto_reset_missed(&state, Utc::now()).await?;
+            due?;
             Ok(())
         }
     });
@@ -45,6 +50,24 @@ pub async fn reset_due(state: &AppState, now: DateTime<Utc>) -> sqlx::Result<usi
         // 超流量的用户恢复可用
         state.nodes_changed();
         tracing::info!(users = n, "已按周期重置流量");
+    }
+    Ok(n)
+}
+
+/// 给用完流量、开了自动重置却还没重置的用户补上，返回重置的人数。条件不满足的（永久账户、有效期不够）不动。
+/// 某个用户失败只记日志，下一轮再试。
+pub async fn auto_reset_missed(state: &AppState, now: DateTime<Utc>) -> sqlx::Result<usize> {
+    let users = User::select(&state.db, "auto_traffic_reset AND traffic_limit_bytes > 0", &[]).await?;
+    let mut n = 0;
+    for u in users.iter().filter(|u| u.effective_status_at(now) == STATUS_LIMITED) {
+        match domain::users::auto_reset_if_limited(&state.db, &u.id, now).await {
+            Ok(true) => n += 1,
+            Ok(false) => {}
+            Err(e) => tracing::warn!(user = %u.username, "补做自动重置失败: {e}"),
+        }
+    }
+    if n > 0 {
+        state.nodes_changed();
     }
     Ok(n)
 }

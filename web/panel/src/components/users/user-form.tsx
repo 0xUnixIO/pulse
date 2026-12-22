@@ -311,7 +311,7 @@ export function UserForm({
         {user ? (
           <Field orientation="horizontal">
             <FieldContent>
-              <FieldLabel htmlFor="user-auto-reset">流量用完自动续</FieldLabel>
+              <FieldLabel htmlFor="user-auto-reset">流量用完自动重置</FieldLabel>
               <FieldDescription>剩余有效期超过 30 天时，自动清零已用流量，到期日提前 30 天。</FieldDescription>
             </FieldContent>
             <Switch id="user-auto-reset" checked={autoReset} onCheckedChange={setAutoReset} />

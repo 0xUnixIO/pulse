@@ -132,12 +132,17 @@ export const CLIENT_LINKS = [
 export const RESET_COST_DAYS = 30
 const DAY = 86_400_000
 
+/** 剩余有效期够不够换一次流量。 */
+export function canPayReset(info: PortalInfo, now = Date.now()): boolean {
+  return !!info.expire_at && new Date(info.expire_at).getTime() > now + RESET_COST_DAYS * DAY
+}
+
 /** 不能自助重置流量的原因（与后端 check_traffic_reset 一致）；可以重置时返回 null。 */
 export function resetBlocker(info: PortalInfo, now = Date.now()): string | null {
   if (info.status === "disabled") return "账户已停用，不能自助重置"
   if (info.upload_bytes + info.download_bytes <= 0) return "还没有用过流量，不需要重置"
   if (!info.expire_at) return "长期有效的账户不支持自助重置"
-  if (new Date(info.expire_at).getTime() <= now + RESET_COST_DAYS * DAY) return `剩余有效期不足 ${RESET_COST_DAYS} 天，不能重置`
+  if (!canPayReset(info, now)) return `剩余有效期不足 ${RESET_COST_DAYS} 天，不能重置`
   return null
 }
 

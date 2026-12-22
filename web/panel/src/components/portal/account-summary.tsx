@@ -10,7 +10,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { daysUntil, expiryLabel, formatBytes, formatDate } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
-import { CLIENT_LINKS, type PortalInfo, resetBlocker } from "./api"
+import { CLIENT_LINKS, canPayReset, type PortalInfo, RESET_COST_DAYS, resetBlocker } from "./api"
 import { Notice, TOUCH } from "./public-shell"
 
 /** 账户状态：停用 > 过期 > 流量用完 > 快到期 > 流量快用完 > 正常。 */
@@ -29,12 +29,14 @@ export function AccountSummary({
   renewHref,
   onResetTraffic,
   onContactSupport,
+  onOpenSettings,
 }: {
   info: PortalInfo
   subUrl: string
   renewHref: string
   onResetTraffic: () => void
   onContactSupport: () => void
+  onOpenSettings: () => void
 }) {
   const used = info.upload_bytes + info.download_bytes
   const limit = info.data_limit
@@ -45,6 +47,7 @@ export function AccountSummary({
   const state = accountState(info, pct, days)
   const expiry = expiryLabel(info.expire_at, "长期有效")
   const resetDays = daysUntil(info.next_traffic_reset_at)
+  const autoReset = info.auto_traffic_reset && !unlimited && canPayReset(info)
   // 写完整类名，Tailwind 才能扫描到
   const meterClass =
     pct >= 100 ? "[&_[data-slot=progress-indicator]]:bg-destructive" : pct >= 80 ? "[&_[data-slot=progress-indicator]]:bg-warning" : ""
@@ -113,11 +116,29 @@ export function AccountSummary({
                 <dd className="mt-0.5 text-xs text-muted-foreground">
                   {resetDays != null && resetDays > 0 ? `${resetDays} 天后已用流量清零` : "即将清零已用流量"}
                 </dd>
+                {autoReset ? <dd className="mt-0.5 text-xs text-muted-foreground">提前用完会自动重置，扣 {RESET_COST_DAYS} 天有效期</dd> : null}
+              </>
+            ) : unlimited ? (
+              <dd className="mt-1 font-medium">不限流量，无需重置</dd>
+            ) : autoReset ? (
+              <>
+                <dd className="mt-1 font-medium">用完自动重置</dd>
+                <dd className="mt-0.5 text-xs text-muted-foreground">每次扣 {RESET_COST_DAYS} 天有效期</dd>
               </>
             ) : (
               <>
                 <dd className="mt-1 font-medium">不自动重置</dd>
-                <dd className="mt-0.5 text-xs text-muted-foreground">用完后需续费</dd>
+                <dd className="mt-0.5 text-xs text-muted-foreground">
+                  {info.auto_traffic_reset ? `剩余有效期不足 ${RESET_COST_DAYS} 天，用完后需续费` : "用完后需续费"}
+                  {!info.auto_traffic_reset && canPayReset(info) ? (
+                    <>
+                      ，或
+                      <button type="button" className="text-foreground underline underline-offset-4" onClick={onOpenSettings}>
+                        开启自动重置
+                      </button>
+                    </>
+                  ) : null}
+                </dd>
               </>
             )}
           </div>

@@ -266,6 +266,21 @@ async fn enroll_connect_push_account_and_disconnect() {
     assert_eq!(req.call, Call::Status, "版本一致时重连不该重新下发");
     node.reply(req.id, Ok(Answer::Status(Box::default()))).await;
     probe.await.unwrap().unwrap();
+
+    // 用量跨过额度、开了自动重置：入账后立即用 30 天有效期换流量，节点收到满额的新余量，用户不掉线
+    let expire = chrono::Utc::now() + chrono::Duration::days(90);
+    sqlx::query("UPDATE users SET traffic_limit_bytes = 1500, auto_traffic_reset = TRUE, expire_at = $2 WHERE id = $1")
+        .bind(&alice.id)
+        .bind(pulse_panel::time::format(expire))
+        .execute(db)
+        .await
+        .unwrap();
+    node.send(usage(2, 2000)).await;
+    let cfg5 = node.expect_apply().await;
+    assert_eq!(cfg5.users.iter().map(|u| (u.name.as_str(), u.limits.budget)).collect::<Vec<_>>(), [("alice", Some(1500))]);
+    let u = pulse_panel::model::User::get(db, &alice.id).await.unwrap().unwrap();
+    assert_eq!(u.used_bytes, 0);
+    assert!((expire - chrono::Duration::days(30) - u.expire_at.unwrap()).num_seconds().abs() <= 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

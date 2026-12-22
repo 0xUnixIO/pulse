@@ -34,7 +34,7 @@ export function SettingsPanel({
     setSaving(true)
     try {
       const r = await api.setAutoReset(enabled)
-      toast.success(r.reset ? `已开启，流量已重置，到期时间提前了 ${RESET_COST_DAYS} 天` : enabled ? "已开启自动换流量" : "已关闭自动换流量")
+      toast.success(r.reset ? `已开启，流量已重置，到期时间提前了 ${RESET_COST_DAYS} 天` : enabled ? "已开启流量用完自动重置" : "已关闭流量用完自动重置")
       onInfoChanged(r.reset)
     } finally {
       setSaving(false)
@@ -65,10 +65,10 @@ export function SettingsPanel({
         <CardContent className="flex flex-col gap-5">
           <Field orientation="horizontal" data-disabled={!info.expire_at || undefined}>
             <FieldContent>
-              <FieldLabel htmlFor="auto-reset">自动换流量</FieldLabel>
+              <FieldLabel htmlFor="auto-reset">流量用完自动重置</FieldLabel>
               <FieldDescription>
                 {info.expire_at
-                  ? `流量一用完就自动换，不用手动操作；条件不满足时线路照常暂停。`
+                  ? `流量一用完就自动重置，不用手动操作；条件不满足时线路照常暂停。`
                   : "长期有效的账户不支持。"}
               </FieldDescription>
             </FieldContent>

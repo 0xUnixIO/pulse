@@ -489,3 +489,45 @@ async fn periodic_traffic_reset_job() {
     assert_eq!(pulse_panel::jobs::users::reset_due(&app.state, now + Duration::minutes(1)).await.unwrap(), 0);
     assert!(!changed(&mut rx));
 }
+
+#[tokio::test]
+async fn missed_auto_resets_are_made_up_once() {
+    let app = TestApp::new().await;
+    let p = &app.db.pool;
+    let now = Utc::now();
+    let days = |n| Some(pulse_panel::time::format(now + Duration::days(n)));
+    // (用户, 开关, 到期, 已用)，额度都是 100；没有任何入账触发，模拟当时漏掉的
+    for (id, auto, expire, used) in [
+        ("missed", true, days(90), 150),
+        ("off", false, days(90), 150),
+        ("short", true, days(20), 150),
+        ("forever", true, None, 150),
+        ("unused", true, days(90), 50),
+    ] {
+        sqlx::query("INSERT INTO users (id, username, status, traffic_limit_bytes, auto_traffic_reset, expire_at, created_at) VALUES ($1, $1, 'active', 100, $2, $3, $4)")
+            .bind(id)
+            .bind(auto)
+            .bind(expire)
+            .bind(pulse_panel::time::format(now))
+            .execute(p)
+            .await
+            .unwrap();
+        common::record_usage(p, id, (used, 0), (used, 0)).await;
+    }
+    let mut rx = app.state.subscribe_changes();
+
+    // 几处同时触发也只扣一次有效期
+    let run = || pulse_panel::jobs::users::auto_reset_missed(&app.state, now);
+    let (a, b, c) = tokio::join!(run(), run(), run());
+    assert_eq!(a.unwrap() + b.unwrap() + c.unwrap(), 1);
+    assert!(changed(&mut rx));
+    let u = User::get(p, "missed").await.unwrap().unwrap();
+    assert_eq!((u.used_bytes, u.effective_status_at(now)), (0, "active"));
+    assert!((now + Duration::days(60) - u.expire_at.unwrap()).num_seconds().abs() <= 1);
+    for (id, used) in [("off", 150), ("short", 150), ("forever", 150), ("unused", 50)] {
+        assert_eq!(User::get(p, id).await.unwrap().unwrap().used_bytes, used, "{id}");
+    }
+
+    assert_eq!(run().await.unwrap(), 0);
+    assert!(!changed(&mut rx));
+}

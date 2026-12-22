@@ -5,7 +5,7 @@ use sqlx::{PgConnection, PgExecutor};
 
 use crate::http::auth::random_hex;
 use crate::model::User;
-use crate::model::user::{RESET_NO, STATUS_ACTIVE, TRAFFIC_RESET_COST_DAYS};
+use crate::model::user::{RESET_NO, STATUS_ACTIVE, STATUS_LIMITED, TRAFFIC_RESET_COST_DAYS};
 
 /// 新用户的可设字段；id、订阅令牌、凭据、创建时间自动生成。
 #[derive(Clone, Debug, Default)]
@@ -114,46 +114,41 @@ pub fn next_traffic_reset_at(user: &User) -> Option<DateTime<Utc>> {
 }
 
 /// 用有效期换流量：清零已用流量，到期时间提前 [`TRAFFIC_RESET_COST_DAYS`] 天。
-/// 条件（状态、有用量、到期时间够长）在同一条 UPDATE 里判断，与用量入账并发时不会多扣或漏扣。
-/// 不满足条件时返回 `Ok(false)`，具体原因用 [`User::check_traffic_reset`] 给出。
+/// 不满足条件（状态、有用量、到期时间够长）时返回 `Ok(false)`，具体原因用 [`User::check_traffic_reset`] 给出。
 /// 和手动重置一样清掉账本（已用流量就是账本求和）。
 pub async fn reset_for_validity(db: &sqlx::PgPool, user_id: &str, now: DateTime<Utc>) -> sqlx::Result<bool> {
-    let mut tx = db.begin().await?;
-    let n = sqlx::query(
-        r#"UPDATE users SET last_traffic_reset_at = to_char($2::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
-            expire_at = to_char((expire_at::timestamptz - make_interval(days => $3)) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
-         WHERE id = $1 AND status IN ('active', 'limited')
-           AND (SELECT COALESCE(SUM(d.billed_up + d.billed_down), 0) FROM usage_daily d WHERE d.user_id = users.id) > 0
-           AND expire_at IS NOT NULL AND expire_at <> '' AND expire_at::timestamptz > $2::timestamptz + make_interval(days => $3)"#,
-    )
-    .bind(user_id)
-    .bind(now)
-    .bind(TRAFFIC_RESET_COST_DAYS as i32)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if n > 0 {
-        sqlx::query("DELETE FROM usage_daily WHERE user_id = $1").bind(user_id).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    Ok(n > 0)
+    exchange_validity(db, user_id, now, |_| true).await
 }
 
-/// 开了自动重置的用户刚用完流量时，立即用有效期换流量。返回是否重置了。
-/// 用量入账之后、用户自己打开开关时调用；重置后调用方要 `nodes_changed()`。
+/// 开了自动重置的用户用完流量时，用有效期换流量。返回是否重置了。
+/// 用量入账之后、打开开关时、每分钟的兜底检查都会调用；重置后调用方要 `nodes_changed()`。
 pub async fn auto_reset_if_limited(db: &sqlx::PgPool, user_id: &str, now: DateTime<Utc>) -> sqlx::Result<bool> {
-    let Some(user) = User::get(db, user_id).await? else {
-        return Ok(false);
-    };
-    if !user.auto_traffic_reset || user.effective_status_at(now) != crate::model::user::STATUS_LIMITED {
-        return Ok(false);
-    }
-    if user.check_traffic_reset(now).is_err() {
-        return Ok(false);
-    }
-    let done = reset_for_validity(db, user_id, now).await?;
+    let done = exchange_validity(db, user_id, now, |u| u.auto_traffic_reset && u.effective_status_at(now) == STATUS_LIMITED).await?;
     if done {
-        tracing::info!(user = %user.username, days = TRAFFIC_RESET_COST_DAYS, "流量用尽，已自动重置并扣减有效期");
+        tracing::info!(user = %user_id, days = TRAFFIC_RESET_COST_DAYS, "流量用尽，已自动重置并扣减有效期");
     }
     Ok(done)
+}
+
+/// 先锁住用户行再判断条件：入账、续费、重置都锁同一行，几处同时触发时后来的看到的是重置后的数据，不会扣两次有效期。
+async fn exchange_validity(db: &sqlx::PgPool, user_id: &str, now: DateTime<Utc>, wanted: impl Fn(&User) -> bool) -> sqlx::Result<bool> {
+    let mut tx = db.begin().await?;
+    sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE").bind(user_id).execute(&mut *tx).await?;
+    let Some(user) = User::get(&mut *tx, user_id).await? else {
+        return Ok(false);
+    };
+    if !wanted(&user) || user.check_traffic_reset(now).is_err() {
+        return Ok(false);
+    }
+    sqlx::query(
+        r#"UPDATE users SET expire_at = to_char((expire_at::timestamptz - make_interval(days => $2)) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+         WHERE id = $1"#,
+    )
+    .bind(user_id)
+    .bind(TRAFFIC_RESET_COST_DAYS as i32)
+    .execute(&mut *tx)
+    .await?;
+    reset_traffic(&mut tx, user_id, now).await?;
+    tx.commit().await?;
+    Ok(true)
 }
