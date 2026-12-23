@@ -2231,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-api"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ipnet",
  "serde",
@@ -2241,7 +2241,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-link"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "pulse-api",
  "rcgen",
@@ -2290,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-node"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -2321,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "pulse-panel"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -3680,8 +3680,8 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tunnel-proto"
-version = "0.4.0"
-source = "git+https://github.com/0xUnixIO/tunnel-proto?tag=v0.4.0#60a1096e3c9d8b42c55c90cfaea2b61ade342a02"
+version = "0.5.0"
+source = "git+https://github.com/0xUnixIO/tunnel-proto?tag=v0.5.0#f7077c81648c009c1e108da43f668e95b145721f"
 dependencies = [
  "argon2",
  "aws-lc-rs",
