@@ -178,6 +178,18 @@ async fn create_validate_and_update_inbounds() {
     assert_eq!(v["forwarders"], json!([]));
     let at = inbound(&app, json!({"node_id": n1, "protocol": "anytls", "forwarders": ["154.83.1.2"]})).await;
     assert_eq!(at["forwarders"], json!([]), "AnyTLS 走共用的 TLS 入口，不收转发出口");
+    // 伪装网站：只收域名，只用于 Tsubasa；写进节点配置和订阅
+    let ts = inbound(&app, json!({"node_id": n1, "protocol": "tsubasa", "port": 9200, "site": " WWW.Example.com "})).await;
+    assert_eq!(ts["site"], "www.example.com");
+    let ts_id = ts["id"].as_str().unwrap().to_string();
+    for bad in ["https://a.com", "a.com:443", "1.2.3.4", "localhost", "a..com"] {
+        let (s, v) = app.call(Method::PUT, &format!("/v1/inbounds/{ts_id}"), Some(json!({"site": bad}))).await;
+        assert_eq!((s, err(&v)), (StatusCode::BAD_REQUEST, "site must be a domain name"), "{bad}");
+    }
+    let (_, v) = app.call(Method::PUT, &format!("/v1/inbounds/{ts_id}"), Some(json!({"site": ""}))).await;
+    assert_eq!(v["site"], "");
+    let at = inbound(&app, json!({"node_id": n1, "protocol": "anytls", "site": "a.com"})).await;
+    assert_eq!(at["site"], "");
 
     let (s, v) = app.call(Method::PUT, &format!("/v1/inbounds/{ss_id}"), Some(json!({"protocol": ""}))).await;
     assert_eq!((s, err(&v)), (StatusCode::BAD_REQUEST, "node_id and protocol are required"));

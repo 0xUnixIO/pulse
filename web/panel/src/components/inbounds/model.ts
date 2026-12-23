@@ -135,6 +135,7 @@ export type FieldKey =
   | "burstGb"
   | "burstMbps"
   | "forwarders"
+  | "site"
 
 /**
  * 把后端的英文错误换成能看懂的中文，并指出是哪个字段。
@@ -163,6 +164,7 @@ export function explainError(e: unknown, nameOfTag: (tag: string) => string = (t
     return { field: "forwarders", text: `${m[1]} 范围太大，至少要 /${m[2]}` }
   if ((m = msg.match(/^forwarders: (.+) is not an IP address or CIDR$/))) return { field: "forwarders", text: `${m[1]} 不是 IP 或网段` }
   if (msg === "forwarders: at most 64 entries") return { field: "forwarders", text: "最多 64 条" }
+  if (msg === "site must be a domain name") return { field: "site", text: "填一个域名，不带 https:// 和端口" }
   if (msg.startsWith("user_burst_mb and user_burst_mbps")) return { field: "burstGb", text: "额度和用完后的限速要一起填" }
   if (msg.startsWith("user_burst_mbps")) return { field: "burstMbps", text: "用完后的限速要在 1–100000 Mbps 之间" }
   if (msg.startsWith("user_burst_mb")) return { field: "burstGb", text: "高速额度超出范围（最多约 97000 GB）" }

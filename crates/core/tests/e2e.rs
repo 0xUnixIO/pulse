@@ -809,7 +809,7 @@ fn tsubasa_config(revision: u64, port: u16, key: &str, users: &[&str]) -> NodeCo
         }],
         inbounds: vec![Inbound {
             tag: "ts".into(),
-            protocol: Protocol::Tsubasa { key: key.into(), fec: true, harq: true, obfs: false, pq: false },
+            protocol: Protocol::Tsubasa { key: key.into(), fec: true, harq: true, obfs: false, pq: false, site: None },
             weight: 1.0,
             user_speed: None,
             user_burst: None,
@@ -884,6 +884,27 @@ async fn tsubasa_key_change_replaces_listener() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(freed, "udp port {port} still held after the inbound was removed");
+}
+
+/// 装成浏览器的客户端用自己的密码也能进，流量记在自己名下；同一端口上不伪装的照样能用。
+#[tokio::test]
+async fn tsubasa_quic_look_is_billed_to_the_user() {
+    let env = env(false);
+    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut node = tsubasa_config(1, port, "shared", &["alice", "bob"]);
+    let Protocol::Tsubasa { site, .. } = &mut node.inbounds[0].protocol else { unreachable!() };
+    *site = Some("127.0.0.1:9".into());
+    env.core.apply(&node).unwrap();
+    let echo = echo_tcp().await;
+    let mut cfg = tunnel_proto::tsubasa::session::TsubasaConfig::from_password("pw-bob");
+    cfg.look = Some("www.example.com".into());
+    let client = tunnel_proto::tsubasa::session::TsubasaClient::connect(SocketAddr::from(([127, 0, 0, 1], port)), cfg).await.unwrap();
+    let bob = tunnel_proto::tsubasa::stream::TsubasaMux::from_client(Arc::new(client));
+    assert_eq!(tsubasa_echo(&bob, echo, &[7; 5000], T).await, Some(vec![7; 5000]));
+    let alice = tsubasa_connect(port, "pw-alice").await.unwrap();
+    assert_eq!(tsubasa_echo(&alice, echo, b"plain", T).await.as_deref(), Some(&b"plain"[..]));
+    let used = |name: &str| env.core.usage().accounts.into_iter().find(|a| a.user == name).map(|a| (a.up, a.down));
+    assert_eq!((used("bob"), used("alice")), (Some((5000, 5000)), Some((5, 5))));
 }
 
 #[tokio::test]

@@ -123,6 +123,7 @@ export interface Inbound {
   user_burst_mbps?: number | null;
   /** 外部端口转发（如 zf）的出口网段；从这里来的连接带 PROXY 头说明用户真实 IP。只用于 Shadowsocks */
   forwarders?: string[];
+  site?: string;
 }
 
 export interface InboundsResponse {

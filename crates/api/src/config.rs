@@ -181,6 +181,9 @@ pub enum Protocol {
         obfs: bool,
         #[serde(default = "default_true")]
         pq: bool,
+        /// 认不出的 QUIC 来客转给这个网站，`域名:端口`；缺省不理会。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site: Option<String>,
     },
 }
 

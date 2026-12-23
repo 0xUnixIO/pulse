@@ -38,12 +38,15 @@ pub struct Inbound {
     /// 外部端口转发（如 zf）的出口，CIDR。它们带 PROXY v2 头（TCP 和 UDP）告知用户真实地址。只用于 Shadowsocks。
     #[serde(default)]
     pub forwarders: Vec<String>,
+    /// 伪装网站的域名：客户端装成浏览器用 QUIC 访问它，节点把认不出的来客转给它。空表示不伪装。只用于 Tsubasa。
+    #[serde(default)]
+    pub site: String,
 }
 
 pub const INBOUND_COLUMNS: &str = "id, node_id, COALESCE(protocol, '') AS protocol, COALESCE(tag, '') AS tag, \
     COALESCE(port, 0)::int4 AS port, relay_to, \
     COALESCE(method, '') AS method, COALESCE(password, '') AS password, COALESCE(traffic_rate, 1.0) AS traffic_rate, user_speed_mbps, \
-    user_burst_mb, user_burst_mbps, forwarders";
+    user_burst_mb, user_burst_mbps, forwarders, site";
 
 impl Inbound {
     pub async fn select(db: impl PgExecutor<'_>, where_sql: &'static str, binds: &[&str]) -> sqlx::Result<Vec<Self>> {

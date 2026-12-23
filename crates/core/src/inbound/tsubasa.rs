@@ -32,6 +32,8 @@ pub(crate) struct TsubasaSpec {
     pub harq: bool,
     pub obfs: bool,
     pub pq: bool,
+    /// 认不出的 QUIC 来客转给的网站。
+    pub site: Option<String>,
 }
 
 impl TsubasaSpec {
@@ -42,6 +44,7 @@ impl TsubasaSpec {
         cfg.harq = self.harq;
         cfg.obfs = self.obfs;
         cfg.pq = self.pq;
+        cfg.site = self.site.clone();
         cfg
     }
 }

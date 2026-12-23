@@ -17,6 +17,7 @@ import {
   FieldTitle,
 } from "@/components/ui/field"
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput, InputGroupText } from "@/components/ui/input-group"
+import { Input } from "@/components/ui/input"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet"
@@ -68,6 +69,8 @@ type Draft = {
   burstMbps: string
   /** 外部转发出口，每行一个 IP 或网段 */
   forwarders: string
+  /** Tsubasa 的伪装网站，空表示不伪装 */
+  site: string
 }
 
 const PROTOCOLS: { value: InboundProtocol; title: string; description: string }[] = [
@@ -99,6 +102,7 @@ function initDraft(ib: Inbound | null, nodeId: string): Draft {
       burstGb: "",
       burstMbps: "",
       forwarders: "",
+      site: "",
     }
   }
   return {
@@ -115,6 +119,7 @@ function initDraft(ib: Inbound | null, nodeId: string): Draft {
     burstGb: ib.user_burst_mb ? String(mibToGb(ib.user_burst_mb)) : "",
     burstMbps: ib.user_burst_mbps ? String(ib.user_burst_mbps) : "",
     forwarders: (ib.forwarders ?? []).join("\n"),
+    site: ib.site ?? "",
   }
 }
 
@@ -437,6 +442,7 @@ function InboundForm({
       if (bad) e.forwarders = `${bad} 不是 IP 或网段`
       else if (list.length > 64) e.forwarders = "最多 64 条"
     }
+    if (tsubasa && d.site.trim() && !/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/i.test(d.site.trim())) e.site = "填一个域名，不带 https:// 和端口"
     for (const h of hosts) Object.assign(e, validateHost(h))
     return e
   }
@@ -463,7 +469,7 @@ function InboundForm({
       relay_to: canRelay && d.relay && d.relay_to ? d.relay_to : null,
     }
     if (ss) Object.assign(body, { port: Number(d.port), method: d.method, password: d.password.trim(), forwarders: splitForwarders(d.forwarders) })
-    else if (tsubasa) Object.assign(body, { port: Number(d.port), password: d.password.trim() })
+    else if (tsubasa) Object.assign(body, { port: Number(d.port), password: d.password.trim(), site: d.site.trim() })
 
     setSaving(true)
     const creating = !current
@@ -751,6 +757,26 @@ function InboundForm({
                       ) : null}
                       {err("password") ? <FieldError id="inbound-key-error">{err("password")}</FieldError> : null}
                     </Field>
+
+                    {tsubasa ? (
+                      <Field data-invalid={invalid("site")}>
+                        <FieldLabel htmlFor="inbound-site">伪装网站</FieldLabel>
+                        <Input
+                          id="inbound-site"
+                          spellCheck={false}
+                          autoComplete="off"
+                          placeholder="留空则不伪装"
+                          value={d.site}
+                          aria-invalid={invalid("site")}
+                          aria-describedby={described("site", "inbound-site")}
+                          onChange={(e) => patch({ site: e.target.value })}
+                        />
+                        <FieldDescription>
+                          流量看起来像浏览器在访问这个网站，别人来探测时看到的也是它。选一个支持 HTTP/3、离节点近的域名。节点要 0.5.0 以上，客户端更新订阅后生效。
+                        </FieldDescription>
+                        {err("site") ? <FieldError id="inbound-site-error">{err("site")}</FieldError> : null}
+                      </Field>
+                    ) : null}
                   </>
                 ) : (
                   <FieldDescription>

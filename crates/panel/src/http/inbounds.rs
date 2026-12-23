@@ -87,7 +87,7 @@ async fn show(State(state): State<AppState>, Path(id): Path<String>) -> ApiResul
 }
 
 fn trim_inbound(ib: &mut Inbound) {
-    for f in [&mut ib.node_id, &mut ib.protocol, &mut ib.tag, &mut ib.method, &mut ib.password] {
+    for f in [&mut ib.node_id, &mut ib.protocol, &mut ib.tag, &mut ib.method, &mut ib.password, &mut ib.site] {
         *f = f.trim().to_string();
     }
     ib.relay_to = ib.relay_to.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
@@ -182,6 +182,19 @@ fn check_forwarders(ib: &mut Inbound) -> ApiResult<()> {
     Ok(())
 }
 
+/// 伪装网站：一个域名，只用于 Tsubasa。
+fn check_site(ib: &mut Inbound) -> ApiResult<()> {
+    if ib.protocol != PROTOCOL_TSUBASA {
+        ib.site.clear();
+    }
+    ib.site.make_ascii_lowercase();
+    let label =
+        |l: &str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let ok =
+        ib.site.is_empty() || (ib.site.len() <= 100 && ib.site.contains('.') && ib.site.split('.').all(label) && ib.site.parse::<std::net::IpAddr>().is_err());
+    if ok { Ok(()) } else { Err(ApiError::bad("site must be a domain name")) }
+}
+
 /// 每用户限速和高速额度的取值范围；高速额度的两个值要么都填，要么都空。
 fn check_user_limits(ib: &Inbound) -> ApiResult<()> {
     if ib.user_speed_mbps.is_some_and(|v| !(1..=100_000).contains(&v)) {
@@ -252,12 +265,13 @@ async fn save_inbound(state: &AppState, ib: &Inbound, old: Option<&Inbound>) -> 
     }
     sqlx::query(
         "INSERT INTO inbounds (id, node_id, protocol, tag, port, method, password, relay_to, traffic_rate, user_speed_mbps,
-                               user_burst_mb, user_burst_mbps, forwarders)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                               user_burst_mb, user_burst_mbps, forwarders, site)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          ON CONFLICT (id) DO UPDATE SET node_id = excluded.node_id, protocol = excluded.protocol, tag = excluded.tag,
             port = excluded.port, method = excluded.method, password = excluded.password,
             relay_to = excluded.relay_to, traffic_rate = excluded.traffic_rate, user_speed_mbps = excluded.user_speed_mbps,
-            user_burst_mb = excluded.user_burst_mb, user_burst_mbps = excluded.user_burst_mbps, forwarders = excluded.forwarders",
+            user_burst_mb = excluded.user_burst_mb, user_burst_mbps = excluded.user_burst_mbps, forwarders = excluded.forwarders,
+            site = excluded.site",
     )
     .bind(&ib.id)
     .bind(&ib.node_id)
@@ -272,6 +286,7 @@ async fn save_inbound(state: &AppState, ib: &Inbound, old: Option<&Inbound>) -> 
     .bind(ib.user_burst_mb)
     .bind(ib.user_burst_mbps)
     .bind(&ib.forwarders)
+    .bind(&ib.site)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -297,6 +312,7 @@ async fn create(State(state): State<AppState>, JsonBody(body): JsonBody<Map<Stri
     }
     check_user_limits(&ib)?;
     check_forwarders(&mut ib)?;
+    check_site(&mut ib)?;
     check_relay(&state.db, &ib).await?;
     save_inbound(&state, &ib, None).await?;
     state.nodes_changed();
@@ -319,6 +335,7 @@ async fn update(State(state): State<AppState>, Path(id): Path<String>, JsonBody(
     }
     check_user_limits(&ib)?;
     check_forwarders(&mut ib)?;
+    check_site(&mut ib)?;
     check_relay(&state.db, &ib).await?;
     if old.protocol == PROTOCOL_SHADOWSOCKS && (ib.protocol != PROTOCOL_SHADOWSOCKS || ib.node_id != old.node_id) {
         // 这个入站原来可能是所在节点接收中转的唯一端口

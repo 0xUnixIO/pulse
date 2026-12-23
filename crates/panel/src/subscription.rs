@@ -154,7 +154,9 @@ fn nyx_link(h: &Host, password: &str, name: &str) -> Option<String> {
 
 fn tsubasa_link(ib: &Inbound, h: &Host, password: &str, name: &str) -> Option<String> {
     let port = if h.port > 0 { h.port } else { ib.port };
-    Some(format!("tsubasa://{}@{}:{}?fec=1&pq=1&obfs=0#{}", path_escape(password), h.address, port, path_escape(name)))
+    // 装成浏览器访问这个网站。不认识这两项的客户端照旧能连
+    let look = if ib.site.is_empty() { String::new() } else { format!("&look=quic&sni={}", query_escape(&ib.site)) };
+    Some(format!("tsubasa://{}@{}:{}?fec=1&pq=1&obfs=0{look}#{}", path_escape(password), h.address, port, path_escape(name)))
 }
 
 /// SS2022 每个用户的 PSK：由用户密钥派生，与节点端用的相同。
@@ -208,6 +210,15 @@ mod tests {
         let names: Vec<&str> = links.iter().map(|l| l.rsplit_once('#').unwrap().1).collect();
         assert_eq!(names, ["HK", "SeedNet%20%E4%B8%9C%E4%BA%AC%E4%B8%AD%E8%BD%AC%20%5B2x%5D", "US%20LAX%20GIA%2001", "US%20LAX%20GIA%2002"]);
         assert_eq!(links[0], "anytls://p%20w@cdn.example:443?sni=cdn.example#HK");
+    }
+
+    #[test]
+    fn tsubasa_link_names_the_site_only_when_there_is_one() {
+        let h = Host { address: "n.example.com".into(), ..Host::default() };
+        let mut ib = Inbound { port: 9200, ..Inbound::default() };
+        assert_eq!(tsubasa_link(&ib, &h, "pw", "a").unwrap(), "tsubasa://pw@n.example.com:9200?fec=1&pq=1&obfs=0#a");
+        ib.site = "www.example.com".into();
+        assert_eq!(tsubasa_link(&ib, &h, "pw", "a").unwrap(), "tsubasa://pw@n.example.com:9200?fec=1&pq=1&obfs=0&look=quic&sni=www.example.com#a");
     }
 
     #[test]

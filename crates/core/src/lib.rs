@@ -522,11 +522,11 @@ fn compile_inbounds(list: &[api::Inbound]) -> Result<HashMap<&str, InboundDef>, 
                 }
                 InboundKind::Shadowsocks { method: m, key: key.clone() }
             }
-            api::Protocol::Tsubasa { key, fec, harq, obfs, pq } => {
+            api::Protocol::Tsubasa { key, fec, harq, obfs, pq, site } => {
                 if key.is_empty() {
                     return Err(invalid(format!("inbound {}: tsubasa key cannot be empty", ib.tag)));
                 }
-                InboundKind::Tsubasa(TsubasaSpec { key: key.clone(), fec: *fec, harq: *harq, obfs: *obfs, pq: *pq })
+                InboundKind::Tsubasa(TsubasaSpec { key: key.clone(), fec: *fec, harq: *harq, obfs: *obfs, pq: *pq, site: site.clone() })
             }
         };
         let limits =

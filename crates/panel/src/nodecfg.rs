@@ -394,7 +394,14 @@ impl<'a> Builder<'a> {
         let users = self.users_of(ib);
         self.inbounds.push(ApiInbound {
             tag: tag.into(),
-            protocol: Protocol::Tsubasa { key: ib.password.clone(), fec: true, harq: true, obfs: false, pq: true },
+            protocol: Protocol::Tsubasa {
+                key: ib.password.clone(),
+                fec: true,
+                harq: true,
+                obfs: false,
+                pq: true,
+                site: (!ib.site.is_empty()).then(|| format!("{}:443", ib.site)),
+            },
             weight: inbound_weight(ib),
             user_speed: user_speed(ib),
             user_burst: user_burst(ib),
