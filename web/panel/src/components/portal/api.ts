@@ -89,7 +89,9 @@ export function portalApi(token: string) {
   return {
     info: () => request<PortalInfo>(`${base}/info`),
     daily: () => request<{ daily: DailyUsage[] | null }>(`${base}/daily-usage`).then((r) => r.daily ?? []),
-    nodes: () => request<{ usage: NodeUsage[] | null }>(`${base}/node-usage`).then((r) => r.usage ?? []),
+    /** 各服务器的用量；给了 date（UTC 日期）就只看那一天。 */
+    nodes: (date: string | null) =>
+      request<{ usage: NodeUsage[] | null }>(`${base}/node-usage${date ? `?date=${encodeURIComponent(date)}` : ""}`).then((r) => r.usage ?? []),
     hosts: () => request<{ hosts: PortalHost[] | null }>(`${base}/hosts`).then((r) => r.hosts ?? []),
     setExcluded: (host_id: string, excluded: boolean) => request<{ ok: boolean }>(`${base}/hosts/exclude`, { json: { host_id, excluded } }),
     resetTraffic: () => request<{ ok: boolean }>(`${base}/reset-traffic`, { method: "POST" }),

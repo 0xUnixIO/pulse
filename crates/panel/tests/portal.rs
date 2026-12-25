@@ -144,6 +144,21 @@ async fn daily_and_node_usage() {
         "{v}"
     );
 
+    // 只看某一天
+    let yesterday = pulse_panel::time::day(Utc::now() - Duration::days(1));
+    exec(
+        &app,
+        "INSERT INTO usage_daily (user_id, node_id, date, kind, billed_up, billed_down, up_bytes, down_bytes) VALUES ($1, 'n1', $2, 'user', 5, 6, 7, 8)",
+        &[&uid, &yesterday],
+    )
+    .await;
+    let v = app.get(&format!("/v1/portal/{tok}/node-usage?date={yesterday}")).await.1;
+    assert_eq!(v["usage"], json!([{ "node_id": "n1", "node_name": "Tokyo", "total_bytes": 11, "measured_bytes": 15 }]));
+    let v = app.get(&format!("/v1/portal/{tok}/node-usage?date={today}")).await.1;
+    assert_eq!(v["usage"][0]["total_bytes"], 30, "不含昨天的: {v}");
+    assert_eq!(app.get(&format!("/v1/portal/{tok}/node-usage")).await.1["usage"][0]["total_bytes"], 41, "整个周期");
+    assert_eq!(app.get(&format!("/v1/portal/{tok}/node-usage?date=2099-01-01")).await.1["usage"], json!([]));
+
     let (_, other) = user(&app, "dave").await;
     assert_eq!(app.get(&format!("/v1/portal/{other}/daily-usage")).await.1["daily"], json!([]));
     assert_eq!(app.get(&format!("/v1/portal/{other}/node-usage")).await.1["usage"], json!([]));

@@ -31,7 +31,9 @@ export default function UserPage() {
 
   const info = useResource(api.info, token)
   const daily = useResource(api.daily, token)
-  const nodes = useResource(api.nodes, token)
+  // 用量页选中的日期（UTC），null 是整个周期
+  const [day, setDay] = React.useState<string | null>(null)
+  const nodes = useResource(() => api.nodes(day), `${token}:${day ?? ""}`)
   const hosts = useResource(api.hosts, token)
   const tickets = useResource(api.tickets, token)
 
@@ -145,7 +147,7 @@ export default function UserPage() {
               <TabsTrigger value="settings">设置</TabsTrigger>
             </TabsList>
             <TabsContent value="usage">
-              <UsagePanel daily={daily} nodes={nodes} />
+              <UsagePanel daily={daily} nodes={nodes} day={day} onDayChange={setDay} />
             </TabsContent>
             <TabsContent value="lines">
               <LinesPanel hosts={hosts} api={api} />

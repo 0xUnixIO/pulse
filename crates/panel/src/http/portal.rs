@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use axum::extract::multipart::MultipartRejection;
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -195,9 +195,15 @@ struct NodeUsage {
 /// 网卡实测计费从这天（UTC）起整天生效；之前的账本只有计费流量，各时期算法不同，没有可靠的实测数据。
 const MEASURED_SINCE: &str = "2026-12-19";
 
-/// 本周期（上次重置以来）各服务器的计费流量和实测流量，用量多的在前。12 月 19 日之前的旧数据没有实测，不显示；
+#[derive(Deserialize)]
+struct NodeUsageQuery {
+    /// 只看这一天（UTC，`2026-12-19`）；不带就是整个周期。
+    date: Option<String>,
+}
+
+/// 本周期（上次重置以来）或其中某一天各服务器的计费流量和实测流量，用量多的在前。12 月 19 日之前的旧数据没有实测，不显示；
 /// 已删除的服务器合成一行"已删除的服务器"（不给用户看节点 id）。
-async fn node_usage(State(state): State<AppState>, Path(token): Path<String>) -> ApiResult<Json<Value>> {
+async fn node_usage(State(state): State<AppState>, Path(token): Path<String>, Query(q): Query<NodeUsageQuery>) -> ApiResult<Json<Value>> {
     let user = portal_user(&state, &token).await?;
     let usage: Vec<NodeUsage> = sqlx::query_as(
         "SELECT x.node_id, x.node_name, SUM(x.billed)::int8 AS total_bytes, SUM(x.measured)::int8 AS measured_bytes
@@ -205,13 +211,14 @@ async fn node_usage(State(state): State<AppState>, Path(token): Path<String>) ->
                   CASE WHEN n.id IS NOT NULL THEN COALESCE(NULLIF(n.name, ''), n.id) ELSE '已删除的服务器' END AS node_name,
                   d.billed_up + d.billed_down AS billed, d.up_bytes + d.down_bytes AS measured
                FROM usage_daily d LEFT JOIN nodes n ON n.id = d.node_id
-               WHERE d.user_id = $1 AND d.date >= $2) x
+               WHERE d.user_id = $1 AND d.date >= $2 AND ($3::text IS NULL OR d.date = $3)) x
          GROUP BY x.node_id, x.node_name
          HAVING SUM(x.billed) <> 0 OR SUM(x.measured) <> 0
          ORDER BY SUM(x.billed) DESC, x.node_name",
     )
     .bind(&user.id)
     .bind(MEASURED_SINCE)
+    .bind(q.date)
     .fetch_all(&state.db)
     .await?;
     Ok(Json(json!({ "usage": usage })))
