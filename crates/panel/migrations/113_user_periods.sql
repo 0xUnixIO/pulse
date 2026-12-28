@@ -8,19 +8,13 @@ CREATE TABLE user_periods (
 );
 CREATE INDEX user_periods_user ON user_periods (user_id, id);
 
--- 老用户：以前剩余天数可以换流量，现在换成排队的期。剩余有效期每满一期的天数算一期，
--- 减去手里剩余流量已经抵得上的期数（多买、续费时流量是一次发完的）。到期时间和剩余流量都不变。
--- 只处理有套餐、不按周期重置的用户；按周期重置的照旧由周期发流量。
+-- 老用户：以前可以用 30 天有效期换一次流量清零（剩余有效期要超过 30 天），清零后又能用满整个额度。
+-- 换成等值的期：以前能清零几次就排几期，每期 30 天、流量等于现在的总额度，谁能用的总量都不变少。
+-- 到期时间和剩余流量不变。按周期重置的照旧由周期发流量；长期有效的以前也不能换。
 INSERT INTO user_periods (user_id, traffic_bytes, days)
-SELECT u.id, p.traffic_limit, p.duration_days
+SELECT u.id, u.traffic_limit_bytes, 30
 FROM users u
-JOIN plans p ON p.id = u.current_plan_id AND p.traffic_limit > 0 AND p.duration_days > 0
-CROSS JOIN LATERAL (
-    SELECT floor(extract(epoch FROM (NULLIF(u.expire_at, '')::timestamptz - now())) / 86400 / p.duration_days)::bigint AS by_days,
-           GREATEST(COALESCE(u.traffic_limit_bytes, 0)
-               - (SELECT COALESCE(SUM(d.billed_up + d.billed_down), 0) FROM usage_daily d WHERE d.user_id = u.id), 0)::bigint / p.traffic_limit AS in_hand
-) x
-CROSS JOIN LATERAL generate_series(1, x.by_days - x.in_hand)
+CROSS JOIN LATERAL generate_series(1, ceil(extract(epoch FROM (NULLIF(u.expire_at, '')::timestamptz - now())) / 86400 / 30)::bigint - 1)
 WHERE NOT u.is_admin
   AND COALESCE(NULLIF(u.data_limit_reset_strategy, ''), 'no_reset') = 'no_reset'
   AND COALESCE(u.traffic_limit_bytes, 0) > 0;

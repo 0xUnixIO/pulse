@@ -887,27 +887,22 @@ async fn leftover_carries_between_periods_but_not_past_the_last() {
 async fn migration_turns_leftover_days_into_periods() {
     let app = shop_app().await;
     let db = &app.db.pool;
-    let plan = create_plan(&app, json!({})).await;
     let now = Utc::now();
+    // 旧规则：剩余超过 30 天就能扣 30 天清零一次，再用满整个额度；换算后总量不能变少
     // (用户, 额度, 已用, 剩余天数, 重置方式, 应排队的期数)
     let cases = [
         ("days-only", 100, 48, 725, "no_reset", 24),
-        ("prepaid", 613, 331, 342, "no_reset", 9),
+        ("prepaid", 613, 331, 342, "no_reset", 11),
         ("one-left", 200, 164, 37, "no_reset", 1),
-        ("covered", 484, 139, 73, "no_reset", 0),
+        ("stacked", 484, 139, 73, "no_reset", 2),
+        ("just-over", 10, 0, 30, "no_reset", 1),
         ("short", 100, 100, 20, "no_reset", 0),
         ("expired", 100, 0, -40, "no_reset", 0),
         ("monthly", 100, 0, 300, "month", 0),
     ];
     for (name, limit, used, days, strategy, _) in cases {
         let u = existing_user(db, name, limit * GB, used * GB, 0, now + Duration::days(days) + Duration::hours(1)).await;
-        sqlx::query("UPDATE users SET current_plan_id = $2, data_limit_reset_strategy = $3 WHERE id = $1")
-            .bind(&u.id)
-            .bind(&plan)
-            .bind(strategy)
-            .execute(db)
-            .await
-            .unwrap();
+        sqlx::query("UPDATE users SET data_limit_reset_strategy = $2 WHERE id = $1").bind(&u.id).bind(strategy).execute(db).await.unwrap();
     }
     let before = pulse_panel::model::User::list(db).await.unwrap();
     sqlx::raw_sql("DROP TABLE user_periods").execute(db).await.unwrap();
@@ -915,7 +910,33 @@ async fn migration_turns_leftover_days_into_periods() {
     for b in before {
         let a = user(db, &b.id).await;
         assert_eq!((a.expire_at, a.traffic_limit, a.used_bytes), (b.expire_at, b.traffic_limit, b.used_bytes));
-        let want = cases.iter().find(|c| c.0 == a.username).map_or(0, |c| c.5);
-        assert_eq!((a.queued_periods, a.queued_bytes), (want, want * 100 * GB), "{}", a.username);
+        let (limit, want) = cases.iter().find(|c| c.0 == a.username).map_or((0, 0), |c| (c.1, c.5));
+        assert_eq!((a.queued_periods, a.queued_days, a.queued_bytes), (want, want * 30, want * limit * GB), "{}", a.username);
+    }
+}
+
+/// 按月重置的用户在商店买一份：改为按期发放，剩余几个月的流量换成排队的期，不作废。
+#[tokio::test]
+async fn purchase_by_monthly_user_keeps_remaining_months() {
+    let app = shop_app().await;
+    let db = &app.db.pool;
+    let now = Utc::now();
+    for (name, used, start_now) in [("some-left", 20, 0), ("used-up", 50, 1)] {
+        let u = existing_user(db, name, 50 * GB, used * GB, 0, now + Duration::days(284) + Duration::hours(1)).await;
+        sqlx::query("UPDATE users SET data_limit_reset_strategy = 'month', plan_traffic_limit_bytes = $2 WHERE id = $1")
+            .bind(&u.id)
+            .bind(50 * GB)
+            .execute(db)
+            .await
+            .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let bought = periods::Purchase { traffic: 10 * GB, days: 30, count: 1 };
+        assert!(periods::purchase(&mut tx, &u.id, bought, Some("p"), now).await.unwrap());
+        tx.commit().await.unwrap();
+        let r = user(db, &u.id).await;
+        // 284 天 = 当期 + 9 个月；流量用完的马上开始其中一期
+        assert_eq!(r.data_limit_reset_strategy, "no_reset");
+        assert_eq!((r.queued_periods, r.queued_bytes), (10 - start_now, (9 - start_now) * 50 * GB + 10 * GB), "{name}");
+        assert_eq!((r.traffic_limit, r.exhausted()), (50 * GB, false), "{name}");
     }
 }

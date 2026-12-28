@@ -95,11 +95,35 @@ async fn set_expiry(tx: &mut PgConnection, user_id: &str, expire_at: Option<Date
     Ok(())
 }
 
+/// 按周期重置的用户，当期之后还剩几个周期：（每期流量, 每期天数, 期数）。没有、不限期或不限流量时为 `None`。
+fn cycles_left(user: &User, now: DateTime<Utc>) -> Option<(i64, i64, i64)> {
+    let days = match user.data_limit_reset_strategy.as_str() {
+        "day" => 1,
+        "week" => 7,
+        "month" => 30,
+        "year" => 365,
+        _ => return None,
+    };
+    let traffic = if user.plan_traffic_limit > 0 { user.plan_traffic_limit } else { user.traffic_limit };
+    let left = (user.expire_at? - now).num_seconds() - user.queued_days * 86400;
+    // 不足一个周期的零头算当期的
+    let count = (left - 1).div_euclid(days * 86400);
+    (count > 0 && user.traffic_limit > 0).then_some((traffic, days, count))
+}
+
 /// 给已有用户加上买的期，状态恢复为正常。当期还能用就只排队；已到期、流量用完或原来不限期的，马上开始新的一期。
 /// `plan_id` 有值时（商店购买）改成这个套餐，并取消按周期重置：付费用户的流量只按期发。
+/// 原来按周期重置的，剩余有效期里还没发的流量先换成排队的期，不因为取消重置而作废。
 /// 用户不存在时返回 `false`。
 pub async fn purchase(tx: &mut PgConnection, user_id: &str, p: Purchase, plan_id: Option<&str>, now: DateTime<Utc>) -> sqlx::Result<bool> {
-    let Some(user) = lock(tx, user_id).await? else { return Ok(false) };
+    let Some(mut user) = lock(tx, user_id).await? else { return Ok(false) };
+    if plan_id.is_some()
+        && let Some((traffic, days, count)) = cycles_left(&user, now)
+    {
+        append(tx, user_id, traffic, days, count).await?;
+        user.queued_periods += count;
+        user.queued_days += days * count;
+    }
     sqlx::query(
         "UPDATE users SET status = 'active', current_plan_id = COALESCE($2, current_plan_id),
             data_limit_reset_strategy = CASE WHEN $2::text IS NULL THEN data_limit_reset_strategy ELSE $3 END
