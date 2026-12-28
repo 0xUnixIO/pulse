@@ -24,8 +24,15 @@ export type PortalInfo = {
   /** 0 表示不限流量 */
   data_limit: number
   expire_at: string | null
+  /** 按周期重置的账户（管理员开的）才有。 */
   next_traffic_reset_at: string | null
+  /** 流量用完自动开始下一期。 */
   auto_traffic_reset: boolean
+  /** 当期结束的时间；后面还有待开始的期时早于 expire_at。 */
+  period_end: string | null
+  /** 已付费、还没开始的期数和它们的流量之和。 */
+  queued_periods: number
+  queued_bytes: number
   announcements?: Announcement[]
   plan_name?: string
 }
@@ -94,8 +101,8 @@ export function portalApi(token: string) {
       request<{ usage: NodeUsage[] | null }>(`${base}/node-usage${date ? `?date=${encodeURIComponent(date)}` : ""}`).then((r) => r.usage ?? []),
     hosts: () => request<{ hosts: PortalHost[] | null }>(`${base}/hosts`).then((r) => r.hosts ?? []),
     setExcluded: (host_id: string, excluded: boolean) => request<{ ok: boolean }>(`${base}/hosts/exclude`, { json: { host_id, excluded } }),
-    resetTraffic: () => request<{ ok: boolean }>(`${base}/reset-traffic`, { method: "POST" }),
-    setAutoReset: (enabled: boolean) => request<{ ok: boolean; reset: boolean }>(`${base}/auto-traffic-reset`, { json: { enabled } }),
+    startNextPeriod: () => request<{ ok: boolean }>(`${base}/next-period`, { method: "POST" }),
+    setAutoReset: (enabled: boolean) => request<{ ok: boolean; started: boolean }>(`${base}/auto-traffic-reset`, { json: { enabled } }),
     tickets: () => request<{ tickets: Ticket[] | null }>(`${base}/tickets`).then((r) => r.tickets ?? []),
     ticket: (id: string) =>
       request<{ ticket: Ticket; messages: TicketMessage[] | null }>(`${base}/tickets/${encodeURIComponent(id)}`).then((r) => ({
@@ -130,25 +137,11 @@ export const CLIENT_LINKS = [
   { id: "singbox", label: "sing-box", build: (sub: string) => `${CONVERT_BASE_URL}?template=161268503412384&target=sing-box&url=${encodeURIComponent(sub)}` },
 ] as const
 
-/** 自助重置流量要扣的有效期天数（后端 TRAFFIC_RESET_COST_DAYS）。 */
-export const RESET_COST_DAYS = 30
-const DAY = 86_400_000
-
-/** 剩余有效期够不够换一次流量。 */
-export function canPayReset(info: PortalInfo, now = Date.now()): boolean {
-  return !!info.expire_at && new Date(info.expire_at).getTime() > now + RESET_COST_DAYS * DAY
-}
-
-/** 不能自助重置流量的原因（与后端 check_traffic_reset 一致）；可以重置时返回 null。 */
-export function resetBlocker(info: PortalInfo, now = Date.now()): string | null {
-  if (info.status === "disabled") return "账户已停用，不能自助重置"
-  if (info.upload_bytes + info.download_bytes <= 0) return "还没有用过流量，不需要重置"
-  if (!info.expire_at) return "长期有效的账户不支持自助重置"
-  if (!canPayReset(info, now)) return `剩余有效期不足 ${RESET_COST_DAYS} 天，不能重置`
+/** 不能提前开始下一期的原因（与后端 check_early_start 一致）；可以开始时返回 null。 */
+export function nextPeriodBlocker(info: PortalInfo): string | null {
+  if (info.status === "disabled") return "账户已停用，不能开始下一期"
+  if (info.status === "expired") return "账户已到期，请续费"
+  if (info.queued_periods <= 0) return "没有待开始的下一期"
+  if (info.status !== "limited") return "本期流量用完后才能提前开始"
   return null
-}
-
-/** 重置后的到期时间。 */
-export function expiryAfterReset(expire: string) {
-  return new Date(new Date(expire).getTime() - RESET_COST_DAYS * DAY)
 }

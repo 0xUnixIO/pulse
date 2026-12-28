@@ -54,7 +54,6 @@ import {
   type Plan,
   type PlanKind,
   planKind,
-  RESET_ITEMS,
   splitIds,
   type StripePrice,
 } from "./model"
@@ -123,14 +122,13 @@ type Form = {
   kind: PlanKind
   traffic: string
   days: string
-  reset: string
   groups: UserGroup[]
   limited: boolean
   stock: string
   enabled: boolean
 }
 
-type ErrorKey = "name" | "priceId" | "price" | "traffic" | "days" | "stock" | "sortOrder"
+type ErrorKey = "name" | "priceId" | "price" | "traffic" | "days" | "groups" | "stock" | "sortOrder"
 
 /** 字段 → 输入框 id，校验失败时把焦点移过去。 */
 const FIELD_ID: Record<ErrorKey, string> = {
@@ -139,6 +137,7 @@ const FIELD_ID: Record<ErrorKey, string> = {
   price: "plan-price",
   traffic: "plan-traffic",
   days: "plan-days",
+  groups: "plan-groups",
   stock: "plan-stock",
   sortOrder: "plan-sort",
 }
@@ -157,7 +156,6 @@ function initialForm(plan: Plan | null, template: Plan | null, groups: UserGroup
     kind: src ? planKind(src) : "one_time",
     traffic: src && src.traffic_limit > 0 ? String(Number((src.traffic_limit / GiB).toFixed(4))) : "",
     days: src ? String(src.duration_days) : "30",
-    reset: src?.data_limit_reset_strategy || "no_reset",
     groups: groups.filter((g) => ids.includes(g.id)),
     limited: !!src && src.stock_limit !== -1,
     stock: src && src.stock_limit !== -1 ? String(src.stock_limit) : "",
@@ -242,6 +240,7 @@ function PlanForm({
     const traffic = form.traffic.trim()
     if (traffic && !(Number(traffic) >= 0)) e.traffic = "填一个不小于 0 的数字，留空表示不限"
     if (!/^\d+$/.test(form.days.trim())) e.days = "填整数天数，0 表示永久"
+    if (form.enabled && form.groups.length === 0) e.groups = "上架的套餐至少要选一个用户组，否则新用户买完没有节点；暂时不卖就关掉「上架」"
     if (form.limited && !(/^\d+$/.test(form.stock.trim()) && Number(form.stock) >= 1)) e.stock = "限量至少 1 份；不想卖了就关掉「上架」"
     if (form.sortOrder.trim() && !/^-?\d+$/.test(form.sortOrder.trim())) e.sortOrder = "填整数"
     return e
@@ -266,7 +265,6 @@ function PlanForm({
       stripe_price_id: form.priceId.trim(),
       traffic_limit: traffic ? Math.round(Number(traffic) * GiB) : 0,
       duration_days: Number(form.days.trim()),
-      data_limit_reset_strategy: form.reset,
       user_group_ids: form.groups.map((g) => g.id).join(","),
       sort_order: Number(form.sortOrder.trim() || 0),
       enabled: form.enabled,
@@ -500,7 +498,7 @@ function PlanForm({
                   />
                   <InputGroupAddon align="inline-end">GB</InputGroupAddon>
                 </InputGroup>
-                <FieldDescription>留空或 0 表示不限。续费时没用完的会累加。</FieldDescription>
+                <FieldDescription>留空或 0 表示不限。买多份或续费时每份是单独的一期，没用完的带到下一期。</FieldDescription>
                 {err("traffic")}
               </Field>
               <Field data-invalid={!!errors.days || undefined}>
@@ -523,23 +521,7 @@ function PlanForm({
                 {err("days")}
               </Field>
             </div>
-            <Field>
-              <FieldLabel htmlFor="plan-reset">流量重置</FieldLabel>
-              <Select items={RESET_ITEMS} value={form.reset} onValueChange={(v) => v && set("reset", v as string)}>
-                <SelectTrigger id="plan-reset" className="w-full sm:w-48">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {RESET_ITEMS.map((i) => (
-                    <SelectItem key={i.value} value={i.value}>
-                      {i.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <FieldDescription>从开通那天起，按周期把已用流量清零。</FieldDescription>
-            </Field>
-            <Field>
+            <Field data-invalid={!!errors.groups || undefined}>
               <FieldLabel htmlFor="plan-groups">加入用户组</FieldLabel>
               <Combobox
                 multiple
@@ -558,7 +540,7 @@ function PlanForm({
                         {values.map((g) => (
                           <ComboboxChip key={g.id}>{g.name}</ComboboxChip>
                         ))}
-                        <ComboboxChipsInput id="plan-groups" placeholder={values.length ? "" : "选择用户组"} />
+                        <ComboboxChipsInput id="plan-groups" placeholder={values.length ? "" : "选择用户组"} {...invalid("groups")} />
                       </>
                     )}
                   </ComboboxValue>
@@ -581,11 +563,12 @@ function PlanForm({
                     还没有用户组，先去 <Link to="/panel/user-groups">用户组</Link> 建一个。
                   </>
                 ) : form.groups.length === 0 ? (
-                  "付款后用户加入这些组、拿到组里的线路。不选的话，新用户买完没有可用线路。"
+                  "付款后用户加入这些组、拿到组里的线路。上架的套餐必须选。"
                 ) : (
                   "付款后用户加入这些组、拿到组里的线路。"
                 )}
               </FieldDescription>
+              {err("groups")}
             </Field>
           </FieldSet>
 
@@ -627,7 +610,10 @@ function PlanForm({
                 <FieldLabel htmlFor="plan-enabled">上架</FieldLabel>
                 <FieldDescription>关掉后商店不显示，已买的用户不受影响。</FieldDescription>
               </FieldContent>
-              <Switch id="plan-enabled" checked={form.enabled} onCheckedChange={(v) => set("enabled", v)} />
+              <Switch id="plan-enabled" checked={form.enabled} onCheckedChange={(v) => {
+                  set("enabled", v)
+                  if (!v) setErrors((e) => ({ ...e, groups: undefined }))
+                }} />
             </Field>
             <Field data-invalid={!!errors.sortOrder || undefined}>
               <FieldLabel htmlFor="plan-sort">排序</FieldLabel>

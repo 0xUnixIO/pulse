@@ -267,12 +267,13 @@ async fn groups_and_direct_grants_in_one_request() {
 }
 
 #[tokio::test]
-async fn enabling_auto_reset_resets_a_limited_user_at_once() {
+async fn enabling_auto_start_starts_next_period_at_once() {
     let app = TestApp::new().await.admin().await;
     let p = &app.db.pool;
     let expire = Utc::now() + Duration::days(90);
     let v = create(&app, json!({"username": "alice", "traffic_limit_bytes": 100, "expire_at": pulse_panel::time::format(expire)})).await;
     let id = v["id"].as_str().unwrap().to_string();
+    sqlx::query("INSERT INTO user_periods (user_id, traffic_bytes, days) VALUES ($1, 100, 30)").bind(&id).execute(p).await.unwrap();
     common::record_usage(p, &id, (60, 60), (60, 60)).await;
     let mut rx = app.state.subscribe_changes();
 
@@ -281,7 +282,7 @@ async fn enabling_auto_reset_resets_a_limited_user_at_once() {
     assert_eq!(v["auto_traffic_reset"], true);
     assert_eq!(v["used_bytes"], 0);
     let new_expire = pulse_panel::time::parse(v["expire_at"].as_str().unwrap()).unwrap();
-    assert!((expire - Duration::days(30) - new_expire).num_seconds().abs() <= 1);
+    assert!((Utc::now() + Duration::days(30) - new_expire).num_seconds().abs() <= 2);
     assert!(changed(&mut rx));
 
     // 关掉开关只是落库
@@ -491,24 +492,30 @@ async fn periodic_traffic_reset_job() {
 }
 
 #[tokio::test]
-async fn missed_auto_resets_are_made_up_once() {
+async fn period_job_starts_due_and_missed_once() {
     let app = TestApp::new().await;
     let p = &app.db.pool;
     let now = Utc::now();
-    let days = |n| Some(pulse_panel::time::format(now + Duration::days(n)));
-    // (用户, 开关, 到期, 已用)，额度都是 100；没有任何入账触发，模拟当时漏掉的
-    for (id, auto, expire, used) in [
-        ("missed", true, days(90), 150),
-        ("off", false, days(90), 150),
-        ("short", true, days(20), 150),
-        ("forever", true, None, 150),
-        ("unused", true, days(90), 50),
+    // (用户, 自动开始, 剩余天数, 已用, 排队期数)，额度和每期都是 100、30 天
+    for (id, auto, days, used, queued) in [
+        ("missed", true, 50, 150, 1),
+        ("off", false, 50, 150, 1),
+        ("due", false, 30, 40, 1),
+        ("due-limited", true, 30, 150, 1),
+        ("none", true, 90, 150, 0),
+        ("unused", true, 50, 50, 1),
     ] {
         sqlx::query("INSERT INTO users (id, username, status, traffic_limit_bytes, auto_traffic_reset, expire_at, created_at) VALUES ($1, $1, 'active', 100, $2, $3, $4)")
             .bind(id)
             .bind(auto)
-            .bind(expire)
+            .bind(pulse_panel::time::format(now + Duration::days(days)))
             .bind(pulse_panel::time::format(now))
+            .execute(p)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO user_periods (user_id, traffic_bytes, days) SELECT $1, 100, 30 FROM generate_series(1, $2)")
+            .bind(id)
+            .bind(queued)
             .execute(p)
             .await
             .unwrap();
@@ -516,18 +523,24 @@ async fn missed_auto_resets_are_made_up_once() {
     }
     let mut rx = app.state.subscribe_changes();
 
-    // 几处同时触发也只扣一次有效期
-    let run = || pulse_panel::jobs::users::auto_reset_missed(&app.state, now);
+    // 几处同时触发也只开始一次
+    let run = || pulse_panel::jobs::users::start_periods(&app.state, now);
     let (a, b, c) = tokio::join!(run(), run(), run());
-    assert_eq!(a.unwrap() + b.unwrap() + c.unwrap(), 1);
+    assert_eq!(a.unwrap() + b.unwrap() + c.unwrap(), 3);
     assert!(changed(&mut rx));
-    let u = User::get(p, "missed").await.unwrap().unwrap();
-    assert_eq!((u.used_bytes, u.effective_status_at(now)), (0, "active"));
-    assert!((now + Duration::days(60) - u.expire_at.unwrap()).num_seconds().abs() <= 1);
-    for (id, used) in [("off", 150), ("short", 150), ("forever", 150), ("unused", 50)] {
-        assert_eq!(User::get(p, id).await.unwrap().unwrap().used_bytes, used, "{id}");
+    // (额度, 已用, 排队, 剩余天数)：满期的带上剩余流量
+    for (id, want) in [
+        ("missed", (100, 0, 0, 30)),
+        ("off", (100, 150, 1, 50)),
+        ("due", (160, 0, 0, 30)),
+        ("due-limited", (100, 0, 0, 30)),
+        ("none", (100, 150, 0, 90)),
+        ("unused", (100, 50, 1, 50)),
+    ] {
+        let u = User::get(p, id).await.unwrap().unwrap();
+        let days = ((u.expire_at.unwrap() - now).num_seconds() as f64 / 86400.0).round() as i64;
+        assert_eq!((u.traffic_limit, u.used_bytes, u.queued_periods, days), want, "{id}");
     }
-
     assert_eq!(run().await.unwrap(), 0);
     assert!(!changed(&mut rx));
 }

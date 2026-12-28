@@ -1,6 +1,7 @@
-//! 用户的定时任务，每分钟检查一次：按周期（天/周/月/年）重置流量；给用完流量、开了自动重置的用户兜底。
+//! 用户的定时任务，每分钟检查一次：按周期（天/周/月/年）重置流量；当期满了的付费用户开始下一期；
+//! 流量用完、开了「自动开始下一期」的用户兜底。
 //!
-//! 流量用完时拿有效期换流量（自动重置）平时由用量入账触发，但只在跨过额度的那一次。那次失败、面板正好重启，
+//! 流量用完自动开始下一期平时由用量入账触发，但只在跨过额度的那一次。那次失败、面板正好重启，
 //! 或者额度被调低到已用量以下时，由这里补上。
 
 use std::time::Duration;
@@ -8,9 +9,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 
-use crate::domain;
+use crate::domain::{self, periods};
 use crate::model::User;
-use crate::model::user::STATUS_LIMITED;
 use crate::state::AppState;
 
 /// 登记本模块的定时任务（用 [`super::every`]）。
@@ -20,9 +20,8 @@ pub fn start(state: &AppState, stop: &CancellationToken) {
     super::every(stop, "reset-traffic", Duration::from_secs(60), Duration::ZERO, move || {
         let state = state.clone();
         async move {
-            // 先按周期重置：同时到期的用户不用扣有效期
             let due = reset_due(&state, Utc::now()).await;
-            auto_reset_missed(&state, Utc::now()).await?;
+            start_periods(&state, Utc::now()).await?;
             due?;
             Ok(())
         }
@@ -54,20 +53,29 @@ pub async fn reset_due(state: &AppState, now: DateTime<Utc>) -> sqlx::Result<usi
     Ok(n)
 }
 
-/// 给用完流量、开了自动重置却还没重置的用户补上，返回重置的人数。条件不满足的（永久账户、有效期不够）不动。
+/// 开始该开始的期：当期满了的，以及流量用完、开了自动开始却还没开始的。返回开始了的人数。
 /// 某个用户失败只记日志，下一轮再试。
-pub async fn auto_reset_missed(state: &AppState, now: DateTime<Utc>) -> sqlx::Result<usize> {
-    let users = User::select(&state.db, "auto_traffic_reset AND traffic_limit_bytes > 0", &[]).await?;
+pub async fn start_periods(state: &AppState, now: DateTime<Utc>) -> sqlx::Result<usize> {
+    let users = User::select(&state.db, "EXISTS (SELECT 1 FROM user_periods q WHERE q.user_id = users.id)", &[]).await?;
     let mut n = 0;
-    for u in users.iter().filter(|u| u.effective_status_at(now) == STATUS_LIMITED) {
-        match domain::users::auto_reset_if_limited(&state.db, &u.id, now).await {
+    for u in &users {
+        // 先看当期满没满：满了就不算提前，不作废天数
+        let started = if periods::is_due(u, now) {
+            periods::start_due(&state.db, &u.id, now).await
+        } else if u.auto_traffic_reset && u.exhausted() {
+            periods::start_early(&state.db, &u.id, now, true).await
+        } else {
+            continue;
+        };
+        match started {
             Ok(true) => n += 1,
             Ok(false) => {}
-            Err(e) => tracing::warn!(user = %u.username, "补做自动重置失败: {e}"),
+            Err(e) => tracing::warn!(user = %u.username, "开始下一期失败: {e}"),
         }
     }
     if n > 0 {
         state.nodes_changed();
+        tracing::info!(users = n, "已开始下一期");
     }
     Ok(n)
 }

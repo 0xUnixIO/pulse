@@ -57,7 +57,7 @@ async fn token_is_the_credential() {
     for p in ["daily-usage", "node-usage", "hosts", "tickets"] {
         assert_eq!(app.get(&format!("/v1/portal/nope/{p}")).await.0, StatusCode::NOT_FOUND, "{p}");
     }
-    assert_eq!(post(&app, "/v1/portal/nope/reset-traffic", json!({})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(post(&app, "/v1/portal/nope/next-period", json!({})).await.0, StatusCode::NOT_FOUND);
     assert_eq!(post(&app, "/v1/portal/nope/reset-token", json!({})).await.0, StatusCode::NOT_FOUND);
     // 旧路径已删除
     assert_ne!(app.call(Method::POST, "/api/me/reset-token?token=x", None).await.0, StatusCode::OK);
@@ -205,41 +205,50 @@ async fn hosts_and_exclusions() {
     assert_eq!(app.get(&format!("/v1/portal/{tok}/hosts")).await.1["hosts"][0]["excluded"], false);
 }
 
+/// 排一期 100 字节、30 天的。
+async fn queue(app: &TestApp, uid: &str) {
+    exec(app, "INSERT INTO user_periods (user_id, traffic_bytes, days) VALUES ($1, 100, 30)", &[uid]).await;
+}
+
 #[tokio::test]
-async fn self_service_traffic_reset() {
+async fn self_service_next_period() {
     let app = TestApp::new().await;
     let (uid, tok) = user(&app, "frank").await;
-    let path = format!("/v1/portal/{tok}/reset-traffic");
+    let path = format!("/v1/portal/{tok}/next-period");
+    let expire = pulse_panel::time::format(Utc::now() + Duration::days(50));
+    exec(&app, "UPDATE users SET traffic_limit_bytes = 100, expire_at = $2 WHERE id = $1", &[&uid, &expire]).await;
+    queue(&app, &uid).await;
+    let refused = |want: &'static str| {
+        let (app, path) = (&app, &path);
+        async move {
+            let (s, v) = post(app, path, json!({})).await;
+            assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some(want)));
+        }
+    };
 
-    // 永久账户不能重置
-    common::record_usage(&app.db.pool, &uid, (5, 5), (5, 5)).await;
-    let (s, v) = post(&app, &path, json!({})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("永久有效账户无法自助重置流量")));
+    let v = app.get(&format!("/v1/portal/{tok}/info")).await.1;
+    assert_eq!((v["queued_periods"].as_i64(), v["queued_bytes"].as_i64()), (Some(1), Some(100)));
+    let end = pulse_panel::time::parse(v["period_end"].as_str().unwrap()).unwrap();
+    assert!((end - Utc::now() - Duration::days(20)).num_seconds().abs() <= 2, "{end}");
+    refused("本期流量还没用完，用完后才能提前开始下一期").await;
 
-    let short = pulse_panel::time::format(Utc::now() + Duration::days(20));
-    exec(&app, "UPDATE users SET expire_at = $2 WHERE id = $1", &[&uid, &short]).await;
-    let (s, v) = post(&app, &path, json!({})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("剩余有效期不足 30 天，无法自助重置流量")));
-
-    let expire = Utc::now() + Duration::days(90);
-    exec(&app, "UPDATE users SET expire_at = $2 WHERE id = $1", &[&uid, &pulse_panel::time::format(expire)]).await;
-    exec(&app, "INSERT INTO usage_daily (user_id, node_id, date, kind, billed_up, billed_down) VALUES ($1, 'n1', '2026-12-18', 'user', 5, 5)", &[&uid]).await;
+    common::record_usage(&app.db.pool, &uid, (60, 60), (60, 60)).await;
     let mut changes = app.state.subscribe_changes();
     changes.mark_unchanged();
     let (s, v) = post(&app, &path, json!({})).await;
     assert_eq!((s, v["ok"].as_bool()), (StatusCode::OK, Some(true)), "{v}");
     assert!(changes.has_changed().unwrap());
     let u = User::get(&app.db.pool, &uid).await.unwrap().unwrap();
-    assert_eq!((u.upload_bytes, u.download_bytes, u.used_bytes), (0, 0, 0));
-    let moved = expire - u.expire_at.unwrap();
-    assert!((moved - Duration::days(30)).num_seconds().abs() <= 1, "到期时间应提前 30 天: {moved}");
-    assert!(u.last_traffic_reset_at.is_some());
-    // 账本只记本周期：用户页的节点分布从零开始
+    assert_eq!((u.traffic_limit, u.used_bytes, u.queued_periods), (100, 0, 0));
+    assert!((u.expire_at.unwrap() - Utc::now() - Duration::days(30)).num_seconds().abs() <= 2);
     assert_eq!(app.get(&format!("/v1/portal/{tok}/node-usage")).await.1["usage"], json!([]));
 
-    // 已经没有用量了
-    let (s, v) = post(&app, &path, json!({})).await;
-    assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("当前没有可重置的流量")));
+    common::record_usage(&app.db.pool, &uid, (60, 60), (60, 60)).await;
+    refused("没有待开始的下一期，请续费").await;
+    exec(&app, "UPDATE users SET expire_at = '2026-01-01T00:00:00Z' WHERE id = $1", &[&uid]).await;
+    refused("账户已到期，请续费").await;
+    exec(&app, "UPDATE users SET status = 'disabled' WHERE id = $1", &[&uid]).await;
+    refused("账户已停用，不能开始下一期").await;
 }
 
 #[tokio::test]
@@ -254,22 +263,23 @@ async fn auto_traffic_reset_toggle() {
 
     // 未超流量：只改开关
     let v = post(&app, &path, json!({"enabled": true})).await.1;
-    assert_eq!(v, json!({"ok": true, "auto_traffic_reset": true, "reset": false}));
+    assert_eq!(v, json!({"ok": true, "auto_traffic_reset": true, "started": false}));
     assert!(User::get(&app.db.pool, &uid).await.unwrap().unwrap().auto_traffic_reset);
 
-    // 已超流量且有效期够长：打开时立即重置并通知节点
+    // 已用完流量、有排队的期：打开时立即开始并通知节点
     let expire = pulse_panel::time::format(Utc::now() + Duration::days(90));
     exec(&app, "UPDATE users SET auto_traffic_reset = FALSE, traffic_limit_bytes = 1000, expire_at = $2 WHERE id = $1", &[&uid, &expire]).await;
+    queue(&app, &uid).await;
     common::record_usage(&app.db.pool, &uid, (600, 600), (600, 600)).await;
     let mut changes = app.state.subscribe_changes();
     changes.mark_unchanged();
     let v = post(&app, &path, json!({"enabled": true})).await.1;
-    assert_eq!(v, json!({"ok": true, "auto_traffic_reset": true, "reset": true}));
+    assert_eq!(v, json!({"ok": true, "auto_traffic_reset": true, "started": true}));
     assert!(changes.has_changed().unwrap());
     assert_eq!(User::get(&app.db.pool, &uid).await.unwrap().unwrap().used_bytes, 0);
 
     let v = post(&app, &path, json!({"enabled": false})).await.1;
-    assert_eq!(v, json!({"ok": true, "auto_traffic_reset": false, "reset": false}));
+    assert_eq!(v, json!({"ok": true, "auto_traffic_reset": false, "started": false}));
     assert!(!User::get(&app.db.pool, &uid).await.unwrap().unwrap().auto_traffic_reset);
 }
 

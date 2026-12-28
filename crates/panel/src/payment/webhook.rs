@@ -9,11 +9,11 @@ use serde_json::Value;
 use sqlx::{Connection, PgConnection};
 
 use super::model::{ORDER_EXPIRED, ORDER_PENDING, Order, Plan};
-use super::{Grant, expire_after, new_username, placeholder_username, renewal_times, scale_plan};
+use super::{check_quantity, expire_after, new_username, placeholder_username};
+use crate::domain::periods::{self, Purchase};
 use crate::domain::split_ids;
 use crate::domain::users::{self, CreateError, NewUser};
 use crate::http::auth::random_hex;
-use crate::model::user::RESET_NO;
 use crate::state::AppState;
 
 #[derive(Debug, thiserror::Error)]
@@ -60,13 +60,13 @@ async fn checkout_completed(state: &AppState, sess: &Value) -> Result<(), Error>
     if order.status == ORDER_EXPIRED {
         tracing::warn!(order = %order.id, "订单已标为过期，但 Stripe 确认已付款，照常开通");
     }
-    let (plan, grant) = order_plan(&mut tx, &order).await?;
+    let (plan, bought) = order_plan(&mut tx, &order).await?;
     let now = Utc::now();
     let customer = id_of(&sess["customer"]);
     let user_id = if order.user_id.is_empty() {
-        provision(&mut tx, &order, &plan, grant, customer, now).await?
+        provision(&mut tx, &order, &plan, bought, customer, now).await?
     } else {
-        renew(&mut tx, &order.user_id, &plan, grant, now, true).await?;
+        renew(&mut tx, &order.user_id, bought, Some(&plan.id), now).await?;
         order.user_id.clone()
     };
     crate::domain::groups::add_member(&mut tx, &user_id, &split_ids(&plan.user_group_ids)).await?;
@@ -104,12 +104,14 @@ async fn checkout_completed(state: &AppState, sess: &Value) -> Result<(), Error>
     Ok(())
 }
 
-/// 订单的套餐和按份数折算后的权益。套餐被删等情况报错，让 Stripe 稍后重投。
-async fn order_plan(tx: &mut PgConnection, order: &Order) -> Result<(Plan, Grant), Error> {
+/// 订单的套餐和买的期数。套餐被删等情况报错，让 Stripe 稍后重投。
+async fn order_plan(tx: &mut PgConnection, order: &Order) -> Result<(Plan, Purchase), Error> {
     let plan = Plan::get(tx, &order.plan_id).await?;
     let plan = plan.ok_or_else(|| Error::Fulfill(format!("order {}: plan {} not found", order.id, order.plan_id)))?;
-    let grant = scale_plan(plan.traffic_limit, plan.duration_days, order.units()).map_err(|e| Error::Fulfill(format!("order {}: {e}", order.id)))?;
-    Ok((plan, grant))
+    // 负数按 0（不限流量、永久）算
+    let bought = Purchase { traffic: plan.traffic_limit.max(0), days: plan.duration_days.max(0), count: order.units() };
+    check_quantity(bought.traffic, bought.days, bought.count).map_err(|e| Error::Fulfill(format!("order {}: {e}", order.id)))?;
+    Ok((plan, bought))
 }
 
 /// 按会话 id 找订单并锁行；会话 id 当初没写进去时，用 metadata 里的订单 id。
@@ -126,16 +128,17 @@ async fn lock_order(tx: &mut PgConnection, session_id: &str, order_id: &str) -> 
     Order::select_one(&mut *tx, "id = $1 FOR UPDATE", order_id).await
 }
 
-/// 新用户：用户名是下单时定好的（在订单的占位邮箱里，Stripe 后台显示的也是它）；万一重名加随机后缀再试，最多 3 次。
-async fn provision(tx: &mut PgConnection, order: &Order, plan: &Plan, grant: Grant, customer: &str, now: DateTime<Utc>) -> Result<String, Error> {
+/// 新用户：第一期马上开始，多买的排在后面。用户名是下单时定好的（在订单的占位邮箱里，Stripe 后台显示的也是它）；万一重名加随机后缀再试，最多 3 次。
+async fn provision(tx: &mut PgConnection, order: &Order, plan: &Plan, bought: Purchase, customer: &str, now: DateTime<Utc>) -> Result<String, Error> {
     let base = placeholder_username(&order.email).map(str::to_string).unwrap_or_else(new_username);
+    // 永久的不分期，流量一次发完
+    let (granted, queued) = if bought.days == 0 { (bought.traffic * bought.count, 0) } else { (bought.traffic, bought.count - 1) };
     for attempt in 0..3 {
         let new = NewUser {
             username: if attempt == 0 { base.clone() } else { format!("{base}-{}", random_hex(2)) },
-            expire_at: expire_after(now, grant.duration_days),
-            data_limit_reset_strategy: plan.data_limit_reset_strategy.clone(),
-            traffic_limit: grant.traffic_limit,
-            plan_traffic_limit: grant.traffic_limit,
+            expire_at: expire_after(now, bought.days * bought.count),
+            traffic_limit: granted,
+            plan_traffic_limit: granted,
             stripe_customer_id: customer.to_string(),
             current_plan_id: plan.id.clone(),
             ..Default::default()
@@ -144,6 +147,7 @@ async fn provision(tx: &mut PgConnection, order: &Order, plan: &Plan, grant: Gra
         let mut sp = tx.begin().await?;
         match users::create(&mut *sp, new).await {
             Ok(u) => {
+                periods::append(&mut sp, &u.id, bought.traffic, bought.days, queued).await?;
                 sp.commit().await?;
                 return Ok(u.id);
             }
@@ -154,38 +158,11 @@ async fn provision(tx: &mut PgConnection, order: &Order, plan: &Plan, grant: Gra
     Err(Error::Fulfill(format!("order {}: username {base} still taken after retries", order.id)))
 }
 
-/// 续费（与 Go 的 `renewExistingUser` 相同的规则）：
-/// - 到期时间见 [`renewal_times`]；流量周期从同一个起点重新算；
-/// - 剩余流量（额度减已用，不小于 0）加到新套餐额度上；新套餐不限流量时额度清零（不限）；
-/// - 已用流量清零，按天用量明细删掉（与重置流量相同），状态恢复为正常。
-///
-/// `set_plan` 为真时（商店购买）同时改用户的套餐和重置周期；订阅自动续费是同一套餐，不改。
-/// 只用针对性的 UPDATE，并先锁住用户行，期间的用量入账会排在本事务之后。
-async fn renew(tx: &mut PgConnection, user_id: &str, plan: &Plan, grant: Grant, now: DateTime<Utc>, set_plan: bool) -> Result<(), Error> {
-    let current: Option<Option<String>> =
-        sqlx::query_scalar("SELECT expire_at FROM users WHERE id = $1 FOR UPDATE").bind(user_id).fetch_optional(&mut *tx).await?;
-    let Some(current) = current else {
+/// 给已有用户续费，规则见 [`periods::purchase`]。`plan_id` 有值（商店购买）时改用户的套餐；订阅自动续费是同一套餐，不改。
+async fn renew(tx: &mut PgConnection, user_id: &str, bought: Purchase, plan_id: Option<&str>, now: DateTime<Utc>) -> Result<(), Error> {
+    if !periods::purchase(tx, user_id, bought, plan_id, now).await? {
         return Err(Error::Fulfill(format!("user {user_id} not found")));
-    };
-    let (expire_at, anchor) = renewal_times(current.as_deref().and_then(crate::time::parse), grant.duration_days, now);
-    let strategy = if plan.data_limit_reset_strategy.is_empty() { RESET_NO } else { plan.data_limit_reset_strategy.as_str() };
-    sqlx::query(
-        "UPDATE users SET expire_at = $2, plan_traffic_limit_bytes = $3, status = 'active',
-            traffic_limit_bytes = CASE WHEN $3 = 0 THEN 0 ELSE GREATEST(COALESCE(traffic_limit_bytes, 0)
-                - (SELECT COALESCE(SUM(d.billed_up + d.billed_down), 0) FROM usage_daily d WHERE d.user_id = users.id), 0) + $3 END,
-            data_limit_reset_strategy = CASE WHEN $4 THEN $5 ELSE data_limit_reset_strategy END,
-            current_plan_id = CASE WHEN $4 THEN $6 ELSE current_plan_id END
-         WHERE id = $1",
-    )
-    .bind(user_id)
-    .bind(expire_at.map(crate::time::format))
-    .bind(grant.traffic_limit)
-    .bind(set_plan)
-    .bind(strategy)
-    .bind(&plan.id)
-    .execute(&mut *tx)
-    .await?;
-    users::reset_traffic(tx, user_id, anchor).await?;
+    }
     Ok(())
 }
 
@@ -220,8 +197,8 @@ async fn invoice_paid(state: &AppState, inv: &Value) -> Result<(), Error> {
         return Ok(());
     }
     sqlx::query("UPDATE orders SET last_invoice_id = $2 WHERE id = $1").bind(&order.id).bind(invoice_id).execute(&mut *tx).await?;
-    let (plan, grant) = order_plan(&mut tx, &order).await?;
-    renew(&mut tx, &order.user_id, &plan, grant, Utc::now(), false).await?;
+    let (_, bought) = order_plan(&mut tx, &order).await?;
+    renew(&mut tx, &order.user_id, bought, None, Utc::now()).await?;
     tx.commit().await?;
     state.nodes_changed();
     tracing::info!(invoice = invoice_id, order = %order.id, user = %order.user_id, "订阅续费已生效");

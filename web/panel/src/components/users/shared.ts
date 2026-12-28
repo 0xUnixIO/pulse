@@ -19,7 +19,7 @@ export type PanelUser = {
   /** 空为永久。 */
   expire_at?: string
   data_limit_reset_strategy: string
-  /** 当前额度，0 为不限；续费、流量包会叠加在套餐基础额度上。 */
+  /** 当前额度，0 为不限；上一期没用完的会加在套餐基础额度上。 */
   traffic_limit_bytes: number
   /** 套餐基础额度：按周期重置时额度恢复成它。 */
   plan_traffic_limit_bytes: number
@@ -37,7 +37,12 @@ export type PanelUser = {
   email?: string
   secret?: string
   is_admin: boolean
+  /** 流量用完自动开始下一期。 */
   auto_traffic_reset: boolean
+  /** 已付费、还没开始的期：期数、天数之和、流量之和。 */
+  queued_periods: number
+  queued_days: number
+  queued_bytes: number
 }
 
 export type UsersResponse = { total: number; users: PanelUser[] }

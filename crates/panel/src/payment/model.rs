@@ -28,7 +28,6 @@ pub struct Plan {
     pub traffic_limit: i64,
     /// 0 表示不限期。
     pub duration_days: i64,
-    pub data_limit_reset_strategy: String,
     /// 逗号分隔的用户组 id。
     pub user_group_ids: String,
     pub sort_order: i64,
@@ -43,7 +42,7 @@ pub struct Plan {
 const PLAN_COLUMNS: &str = "id, COALESCE(name, '') AS name, COALESCE(description, '') AS description, COALESCE(type, '') AS type, \
     COALESCE(price_cents, 0) AS price_cents, COALESCE(currency, '') AS currency, COALESCE(stripe_price_id, '') AS stripe_price_id, \
     COALESCE(traffic_limit, 0) AS traffic_limit, COALESCE(duration_days, 0) AS duration_days, \
-    COALESCE(data_limit_reset_strategy, '') AS data_limit_reset_strategy, user_group_ids, COALESCE(sort_order, 0) AS sort_order, \
+    user_group_ids, COALESCE(sort_order, 0) AS sort_order, \
     COALESCE(enabled, 0) <> 0 AS enabled, COALESCE(stock_limit, -1) AS stock_limit, \
     COALESCE(stock_sold, 0) AS stock_sold, COALESCE(created_at, '') AS created_at";
 

@@ -469,10 +469,10 @@ async fn on_usage(state: &AppState, session: &Session, report: UsageReport) {
         return;
     }
     for uid in &applied.newly_limited {
-        match crate::domain::users::auto_reset_if_limited(&state.db, uid, Utc::now()).await {
-            Ok(true) => tracing::info!(user = %uid, "流量用完，已自动重置"),
+        match crate::domain::periods::start_early(&state.db, uid, Utc::now(), true).await {
+            Ok(true) => {}
             Ok(false) => tracing::info!(user = %uid, "流量用完，从节点配置里移除"),
-            Err(e) => tracing::warn!(user = %uid, "自动重置失败: {e}"),
+            Err(e) => tracing::warn!(user = %uid, "自动开始下一期失败: {e}"),
         }
     }
     state.nodes_changed();

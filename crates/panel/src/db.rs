@@ -24,6 +24,7 @@ const MIGRATIONS: &[(i32, &str, &str)] = &[
     (110, "Stripe 只用正式环境", include_str!("../migrations/110_stripe_live_only.sql")),
     (111, "入站外部转发出口", include_str!("../migrations/111_inbound_forwarders.sql")),
     (112, "Tsubasa 入站的伪装网站", include_str!("../migrations/112_inbound_site.sql")),
+    (113, "付费流量按期发放", include_str!("../migrations/113_user_periods.sql")),
 ];
 
 pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {

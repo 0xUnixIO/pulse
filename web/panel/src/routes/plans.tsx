@@ -5,7 +5,7 @@ import { toast } from "sonner"
 import { useConfirm } from "@/components/confirm"
 import { LoadError } from "@/components/load-error"
 import { Page, PageHeader, TableFrame } from "@/components/page"
-import { type Order, type Plan, type StripePrice, formatMoney, planKind, planStatus, resetLabel, stockRemaining } from "@/components/plans/model"
+import { type Order, type Plan, type StripePrice, formatMoney, planKind, planStatus, stockRemaining } from "@/components/plans/model"
 import { OrdersPanel } from "@/components/plans/orders-panel"
 import { PlanSheet, type PlanSheetState, type PricesState } from "@/components/plans/plan-sheet"
 import { ShopSettingsPanel } from "@/components/plans/shop-settings-panel"
@@ -49,7 +49,6 @@ function planBody(p: Plan) {
     stripe_price_id: p.stripe_price_id,
     traffic_limit: p.traffic_limit,
     duration_days: p.duration_days,
-    data_limit_reset_strategy: p.data_limit_reset_strategy,
     user_group_ids: p.user_group_ids,
     sort_order: p.sort_order,
     enabled: p.enabled,
@@ -122,6 +121,11 @@ export default function PlansPage() {
   }
 
   async function setEnabled(p: Plan, enabled: boolean) {
+    const ids = p.user_group_ids.split(",").map((x) => x.trim())
+    if (enabled && !groups.some((g) => ids.includes(g.id))) {
+      toast.error(`「${p.name}」不能上架`, { description: "它没有绑定用户组，新用户买完没有节点。先编辑套餐，选好用户组。" })
+      return
+    }
     try {
       await putEnabled(p, enabled)
     } catch (e) {
@@ -325,9 +329,6 @@ function PlanRow({
       </TableCell>
       <TableCell className="text-right">
         <div className="tabular-nums">{p.traffic_limit > 0 ? formatBytes(p.traffic_limit) : "不限"}</div>
-        {p.data_limit_reset_strategy && p.data_limit_reset_strategy !== "no_reset" ? (
-          <div className="text-sm text-muted-foreground">{resetLabel(p.data_limit_reset_strategy)}重置</div>
-        ) : null}
       </TableCell>
       <TableCell className="text-right tabular-nums">{p.duration_days > 0 ? `${p.duration_days} 天` : "永久"}</TableCell>
       <TableCell className="hidden text-right tabular-nums md:table-cell">

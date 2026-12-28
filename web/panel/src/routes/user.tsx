@@ -7,7 +7,7 @@ import { useConfirm } from "@/components/confirm"
 import { LoadError } from "@/components/load-error"
 import { AccountSummary, AccountSummarySkeleton } from "@/components/portal/account-summary"
 import { Announcements } from "@/components/portal/announcements"
-import { expiryAfterReset, portalApi, resetBlocker, subscriptionUrl } from "@/components/portal/api"
+import { nextPeriodBlocker, portalApi, subscriptionUrl } from "@/components/portal/api"
 import { LinesPanel } from "@/components/portal/lines-panel"
 import { PublicShell, TOUCH } from "@/components/portal/public-shell"
 import { RequestError } from "@/components/portal/request"
@@ -18,7 +18,7 @@ import { useResource } from "@/components/portal/use-resource"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { formatBytes, formatDate } from "@/lib/format"
+import { formatDate } from "@/lib/format"
 
 type Tab = "usage" | "lines" | "tickets" | "settings"
 
@@ -49,22 +49,21 @@ export default function UserPage() {
     if (username) document.title = `${username} · Pulse`
   }, [username])
 
-  function resetTraffic() {
+  function startNextPeriod() {
     const d = info.data
     if (!d) return
-    const blocker = resetBlocker(d)
-    if (blocker || !d.expire_at) {
-      toast.error(blocker ?? "现在不能重置流量")
+    const blocker = nextPeriodBlocker(d)
+    if (blocker) {
+      toast.error(blocker)
       return
     }
     confirm({
-      title: "重置流量？",
-      description: `已用的 ${formatBytes(d.upload_bytes + d.download_bytes)} 会清零，到期时间从 ${formatDate(d.expire_at)} 提前到 ${formatDate(expiryAfterReset(d.expire_at))}。本期每天和各服务器的用量记录也会一起清空，不能撤销。`,
-      confirmText: "重置流量",
-      destructive: true,
+      title: "开始下一期？",
+      description: `本期剩下的天数作废${d.period_end ? `（原本到 ${formatDate(d.period_end)}）` : ""}，下一期从现在算起，之后还剩 ${d.queued_periods - 1} 期待开始。本期每天和各服务器的用量记录会清空，不能撤销。`,
+      confirmText: "开始下一期",
       onConfirm: async () => {
-        await api.resetTraffic()
-        toast.success("流量已重置")
+        await api.startNextPeriod()
+        toast.success("下一期已开始")
         await Promise.all([info.reload(), daily.reload(), nodes.reload()])
       },
     })
@@ -129,7 +128,7 @@ export default function UserPage() {
         </>
       ) : (
         <>
-          <AccountSummary info={info.data} subUrl={subUrl} renewHref={renewHref} onResetTraffic={resetTraffic} onContactSupport={contactSupport} onOpenSettings={openSettings} />
+          <AccountSummary info={info.data} subUrl={subUrl} renewHref={renewHref} onStartNextPeriod={startNextPeriod} onContactSupport={contactSupport} onOpenSettings={openSettings} />
           {info.data.announcements?.length ? <Announcements items={info.data.announcements} /> : null}
           <Tabs ref={tabsRef} value={tab} onValueChange={(v) => setTab(v as Tab)} className="gap-3">
             <TabsList className="w-full group-data-horizontal/tabs:h-10">
@@ -166,7 +165,7 @@ export default function UserPage() {
                     nodes.reload()
                   }
                 }}
-                onResetTraffic={resetTraffic}
+                onStartNextPeriod={startNextPeriod}
                 onResetLink={resetLink}
               />
             </TabsContent>

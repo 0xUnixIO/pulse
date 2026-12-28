@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 fn plan_body() -> Value {
     json!({ "name": " Basic ", "description": "d", "type": "one_time", "price_cents": 500, "currency": "", "stripe_price_id": "price_1",
-        "traffic_limit": 1024, "duration_days": 30, "data_limit_reset_strategy": "month", "user_group_ids": "g1,g2",
+        "traffic_limit": 1024, "duration_days": 30, "user_group_ids": "g1,g2",
         "sort_order": 2, "enabled": true, "stock_limit": 0 })
 }
 
@@ -31,6 +31,16 @@ async fn plans_crud() {
     assert_eq!((s, serde_json::from_slice::<Value>(&v).unwrap()["error"].clone()), (StatusCode::BAD_REQUEST, json!("invalid json body")));
     let (s, v) = app.call(Method::POST, "/v1/plans", Some(json!({ "name": "  " }))).await;
     assert_eq!((s, v["error"].as_str()), (StatusCode::BAD_REQUEST, Some("name is required")));
+
+    // 没有用户组（没填，或填的组都不存在）的套餐不能上架，可以存成下架
+    let no_group = json!("enabled plan needs a user group");
+    let (s, v) = app.call(Method::POST, "/v1/plans", Some(plan_body())).await;
+    assert_eq!((s, &v["error"]), (StatusCode::BAD_REQUEST, &no_group));
+    sqlx::query("INSERT INTO user_groups (id, name) VALUES ('g1', 'vip')").execute(db).await.unwrap();
+    let mut bare = plan_body();
+    bare["user_group_ids"] = json!("");
+    let (s, v) = app.call(Method::POST, "/v1/plans", Some(bare.clone())).await;
+    assert_eq!((s, &v["error"]), (StatusCode::BAD_REQUEST, &no_group));
 
     // 新建：默认值（币种 usd、限量 0 视为不限）
     let (s, created) = app.call(Method::POST, "/v1/plans", Some(plan_body())).await;
@@ -55,6 +65,13 @@ async fn plans_crud() {
     let names: Vec<&str> = v["plans"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["Pro", "Basic"]);
     assert_eq!(app.get(&format!("/v1/plans/{id}")).await.1, created);
+
+    // 已上架的套餐不能清空用户组；同时下架就可以
+    let (s, v) = app.call(Method::PUT, &format!("/v1/plans/{id}"), Some(bare.clone())).await;
+    assert_eq!((s, &v["error"]), (StatusCode::BAD_REQUEST, &no_group));
+    assert_eq!(app.get(&format!("/v1/plans/{id}")).await.1, created);
+    bare["enabled"] = json!(false);
+    assert_eq!(app.call(Method::PUT, &format!("/v1/plans/{id}"), Some(bare)).await.0, StatusCode::OK);
 
     // 编辑：已售数量和创建时间保留
     sqlx::query("UPDATE plans SET stock_sold = 7 WHERE id = $1").bind(&id).execute(db).await.unwrap();

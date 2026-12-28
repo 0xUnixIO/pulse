@@ -127,7 +127,7 @@ export function UserForm({
     setPlanId(id)
     setLimitText(bytesToGbText(p.traffic_limit))
     setExpire(dayEnd(addDays(new Date(), p.duration_days)))
-    setStrategy(p.data_limit_reset_strategy || "no_reset")
+    setStrategy("no_reset")
     setGroupIds(splitIds(p.user_group_ids).filter((g) => groups?.some((x) => x.id === g)))
     clearError("limit")
   }
@@ -303,7 +303,7 @@ export function UserForm({
                 />
                 <InputGroupAddon align="inline-end">GB</InputGroupAddon>
               </InputGroup>
-              <FieldDescription>套餐的基础额度。续费、流量包叠加上去的部分在周期重置时清掉，额度恢复成这个值。</FieldDescription>
+              <FieldDescription>套餐的基础额度。叠加上去的部分在周期重置时清掉，额度恢复成这个值。</FieldDescription>
               {errors.plan ? <FieldError id="user-plan-error">{errors.plan}</FieldError> : null}
             </Field>
           </>
@@ -311,8 +311,8 @@ export function UserForm({
         {user ? (
           <Field orientation="horizontal">
             <FieldContent>
-              <FieldLabel htmlFor="user-auto-reset">流量用完自动重置</FieldLabel>
-              <FieldDescription>剩余有效期超过 30 天时，自动清零已用流量，到期日提前 30 天。</FieldDescription>
+              <FieldLabel htmlFor="user-auto-reset">流量用完自动开始下一期</FieldLabel>
+              <FieldDescription>有已付费、待开始的期时才生效；本期剩下的天数作废。</FieldDescription>
             </FieldContent>
             <Switch id="user-auto-reset" checked={autoReset} onCheckedChange={setAutoReset} />
           </Field>

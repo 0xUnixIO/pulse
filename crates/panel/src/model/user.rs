@@ -1,6 +1,6 @@
 //! 用户和用户的入站授权。
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgExecutor;
 
@@ -10,9 +10,6 @@ pub const STATUS_LIMITED: &str = "limited";
 pub const STATUS_EXPIRED: &str = "expired";
 
 pub const RESET_NO: &str = "no_reset";
-
-/// 重置流量要扣掉的有效期天数。
-pub const TRAFFIC_RESET_COST_DAYS: i64 = 30;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct User {
@@ -54,7 +51,12 @@ pub struct User {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub secret: String,
     pub is_admin: bool,
+    /// 流量用完自动开始下一期。
     pub auto_traffic_reset: bool,
+    /// 已付费、还没开始的期：期数、天数之和、流量之和（见 [`crate::domain::periods`]）。
+    pub queued_periods: i64,
+    pub queued_days: i64,
+    pub queued_bytes: i64,
 }
 
 /// 读用户用的列，与 [`User::from_row`] 对应。用量是账本 `usage_daily` 的合计（本周期），用户表上不存。
@@ -67,7 +69,10 @@ pub const USER_COLUMNS: &str = "id, COALESCE(username, '') AS username, COALESCE
     (SELECT COALESCE(SUM(d.down_bytes), 0)::int8 FROM usage_daily d WHERE d.user_id = users.id) AS raw_download_bytes, \
     last_traffic_reset_at, online_at, COALESCE(connections, 0) AS connections, COALESCE(devices, 0) AS devices, \
     COALESCE(created_at, '') AS created_at, COALESCE(sub_token, '') AS sub_token, COALESCE(stripe_customer_id, '') AS stripe_customer_id, \
-    COALESCE(current_plan_id, '') AS current_plan_id, COALESCE(email, '') AS email, secret, is_admin, auto_traffic_reset";
+    COALESCE(current_plan_id, '') AS current_plan_id, COALESCE(email, '') AS email, secret, is_admin, auto_traffic_reset, \
+    (SELECT COUNT(*) FROM user_periods q WHERE q.user_id = users.id) AS queued_periods, \
+    (SELECT COALESCE(SUM(q.days), 0)::int8 FROM user_periods q WHERE q.user_id = users.id) AS queued_days, \
+    (SELECT COALESCE(SUM(q.traffic_bytes), 0)::int8 FROM user_periods q WHERE q.user_id = users.id) AS queued_bytes";
 
 #[derive(sqlx::FromRow)]
 struct UserRow {
@@ -95,6 +100,9 @@ struct UserRow {
     secret: String,
     is_admin: bool,
     auto_traffic_reset: bool,
+    queued_periods: i64,
+    queued_days: i64,
+    queued_bytes: i64,
 }
 
 impl From<UserRow> for User {
@@ -126,6 +134,9 @@ impl From<UserRow> for User {
             secret: r.secret,
             is_admin: r.is_admin,
             auto_traffic_reset: r.auto_traffic_reset,
+            queued_periods: r.queued_periods,
+            queued_days: r.queued_days,
+            queued_bytes: r.queued_bytes,
         }
     }
 }
@@ -163,7 +174,7 @@ impl User {
         if self.expire_at.is_some_and(|e| now > e) {
             return STATUS_EXPIRED;
         }
-        if self.traffic_limit > 0 && self.used_bytes >= self.traffic_limit {
+        if self.exhausted() {
             return STATUS_LIMITED;
         }
         STATUS_ACTIVE
@@ -177,21 +188,14 @@ impl User {
         self.effective_status_at(now) == STATUS_ACTIVE
     }
 
-    /// 自助重置流量的前提，与 Go 的 `CheckTrafficReset` 相同；不允许时返回原因。
-    pub fn check_traffic_reset(&self, now: DateTime<Utc>) -> Result<(), &'static str> {
-        if self.status != STATUS_ACTIVE && self.status != STATUS_LIMITED {
-            return Err("traffic reset not allowed: status not active");
-        }
-        if self.upload_bytes + self.download_bytes <= 0 {
-            return Err("traffic reset not allowed: no traffic used");
-        }
-        let Some(exp) = self.expire_at else {
-            return Err("traffic reset not allowed: permanent account");
-        };
-        if exp <= now + Duration::days(TRAFFIC_RESET_COST_DAYS) {
-            return Err("traffic reset not allowed: remaining validity too short");
-        }
-        Ok(())
+    /// 有额度且已用完。
+    pub fn exhausted(&self) -> bool {
+        self.traffic_limit > 0 && self.used_bytes >= self.traffic_limit
+    }
+
+    /// 剩余流量，超用时为 0；不限流量的也是 0。
+    pub fn remaining_traffic(&self) -> i64 {
+        (self.traffic_limit - self.used_bytes).max(0)
     }
 }
 

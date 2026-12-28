@@ -8,6 +8,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::domain::split_ids;
 use crate::error::{ApiError, ApiResult};
 use crate::http::JsonBody;
 use crate::model::settings;
@@ -45,7 +46,6 @@ struct PlanBody {
     stripe_price_id: String,
     traffic_limit: i64,
     duration_days: i64,
-    data_limit_reset_strategy: String,
     user_group_ids: String,
     sort_order: i64,
     enabled: bool,
@@ -75,16 +75,24 @@ impl PlanBody {
 
 /// 新建或编辑套餐；编辑时不改创建时间。
 const UPSERT_PLAN: &str = "INSERT INTO plans (id, name, description, type, price_cents, currency, stripe_price_id, traffic_limit,
-        duration_days, data_limit_reset_strategy, user_group_ids, sort_order, enabled, stock_limit, stock_sold, created_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+        duration_days, user_group_ids, sort_order, enabled, stock_limit, stock_sold, created_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
     ON CONFLICT (id) DO UPDATE SET name = excluded.name, description = excluded.description, type = excluded.type,
         price_cents = excluded.price_cents, currency = excluded.currency, stripe_price_id = excluded.stripe_price_id,
         traffic_limit = excluded.traffic_limit, duration_days = excluded.duration_days,
-        data_limit_reset_strategy = excluded.data_limit_reset_strategy, user_group_ids = excluded.user_group_ids,
+        user_group_ids = excluded.user_group_ids,
         sort_order = excluded.sort_order, enabled = excluded.enabled, stock_limit = excluded.stock_limit,
         stock_sold = excluded.stock_sold";
 
 async fn save_plan(state: &AppState, id: &str, p: &PlanBody, sold: i64, created_at: &str) -> ApiResult<Plan> {
+    // 线路只从用户组来：上架的套餐至少要有一个还在的组，否则新用户付了款没有节点
+    if p.enabled {
+        let has_group: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM user_groups WHERE id = ANY($1))").bind(split_ids(&p.user_group_ids)).fetch_one(&state.db).await?;
+        if !has_group {
+            return Err(ApiError::bad("enabled plan needs a user group"));
+        }
+    }
     sqlx::query(UPSERT_PLAN)
         .bind(id)
         .bind(p.name.trim())
@@ -95,7 +103,6 @@ async fn save_plan(state: &AppState, id: &str, p: &PlanBody, sold: i64, created_
         .bind(&p.stripe_price_id)
         .bind(p.traffic_limit)
         .bind(p.duration_days)
-        .bind(&p.data_limit_reset_strategy)
         .bind(&p.user_group_ids)
         .bind(p.sort_order)
         .bind(i64::from(p.enabled))

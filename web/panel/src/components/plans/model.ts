@@ -18,7 +18,6 @@ export interface Plan {
   traffic_limit: number
   /** 0 表示永久（不到期）。 */
   duration_days: number
-  data_limit_reset_strategy: string
   /** 逗号分隔的用户组 id。 */
   user_group_ids: string
   sort_order: number
@@ -54,18 +53,6 @@ export interface StripePrice {
   currency: string
   recurring: boolean
   product_name: string
-}
-
-export const RESET_ITEMS = [
-  { label: "不重置", value: "no_reset" },
-  { label: "每天", value: "day" },
-  { label: "每周", value: "week" },
-  { label: "每月", value: "month" },
-  { label: "每年", value: "year" },
-]
-
-export function resetLabel(v: string): string {
-  return RESET_ITEMS.find((i) => i.value === v)?.label ?? "不重置"
 }
 
 export function planKind(p: { type: string }): PlanKind {

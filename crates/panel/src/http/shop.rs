@@ -161,7 +161,7 @@ async fn checkout(State(state): State<AppState>, ClientIp(ip): ClientIp, headers
     if plan.stripe_price_id.is_empty() {
         return Err(ApiError::bad("plan has no Stripe price configured"));
     }
-    payment::scale_plan(plan.traffic_limit, plan.duration_days, quantity).map_err(ApiError::BadRequest)?;
+    payment::check_quantity(plan.traffic_limit, plan.duration_days, quantity).map_err(ApiError::BadRequest)?;
     let amount_cents = plan.price_cents.checked_mul(quantity).filter(|a| (0..=MAX_AMOUNT_CENTS).contains(a));
     let Some(amount_cents) = amount_cents else {
         return Err(ApiError::bad("order amount is out of range"));

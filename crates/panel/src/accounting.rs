@@ -144,7 +144,7 @@ pub struct Applied {
     /// 重复或过期的报告，什么都没做。
     pub duplicate: bool,
     pub users: BTreeMap<String, UserDelta>,
-    /// 这次刚用完流量的用户 id：要重新下发配置（把他们去掉），开了自动重置的先重置。
+    /// 这次刚用完流量的用户 id：要重新下发配置（把他们去掉），开了自动开始下一期的先开始。
     pub newly_limited: Vec<String>,
     /// 这次写进账本的行。
     pub rows: Vec<LedgerRow>,

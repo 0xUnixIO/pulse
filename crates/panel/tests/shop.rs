@@ -15,6 +15,7 @@ use chrono::{DateTime, Duration, Utc};
 use common::TestApp;
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
+use pulse_panel::domain::periods::{self, Purchase};
 use pulse_panel::domain::users::{self, NewUser};
 use pulse_panel::model::settings;
 use pulse_panel::payment::stripe;
@@ -185,8 +186,10 @@ async fn shop_app() -> TestApp {
 }
 
 async fn create_plan(app: &TestApp, body: Value) -> String {
+    // 上架的套餐必须有用户组，默认给一个没有线路的
+    sqlx::query("INSERT INTO user_groups (id, name, inbound_ids) VALUES ('g0', 'default', '') ON CONFLICT DO NOTHING").execute(&app.db.pool).await.unwrap();
     let mut plan = json!({ "name": "Basic", "type": "one_time", "price_cents": 500, "currency": "usd", "stripe_price_id": "price_basic",
-        "traffic_limit": 100 * GB, "duration_days": 30, "data_limit_reset_strategy": "month", "user_group_ids": "",
+        "traffic_limit": 100 * GB, "duration_days": 30, "user_group_ids": "g0",
         "sort_order": 0, "enabled": true, "stock_limit": -1 });
     for (k, v) in body.as_object().unwrap() {
         plan[k] = v.clone();
@@ -308,10 +311,12 @@ async fn new_user_checkout_then_webhook_provisions_exactly_once() {
     let u = user(db, &o.user_id).await;
     // 开户用的是下单时定好的用户名；占位邮箱不记到用户上
     assert_eq!((u.username.as_str(), u.email.as_str()), (planned.as_str(), ""));
-    assert_eq!((u.traffic_limit, u.plan_traffic_limit), (200 * GB, 200 * GB));
+    assert_eq!((u.traffic_limit, u.plan_traffic_limit), (100 * GB, 100 * GB));
+    // 第二份排队，开始时才发流量
+    assert_eq!((u.queued_periods, u.queued_days, u.queued_bytes), (1, 30, 100 * GB));
     // 两份 30 天：从付款时起 60 天
     assert_eq!(u.expire_at, Some(pulse_panel::time::parse(&paid_at).unwrap() + Duration::days(60)));
-    assert_eq!((u.status.as_str(), u.data_limit_reset_strategy.as_str(), u.current_plan_id.as_str()), ("active", "month", plan_id.as_str()));
+    assert_eq!((u.status.as_str(), u.data_limit_reset_strategy.as_str(), u.current_plan_id.as_str()), ("active", "no_reset", plan_id.as_str()));
     assert_eq!(u.stripe_customer_id, "cus_123");
     assert!(!u.secret.is_empty() && !u.sub_token.is_empty());
     assert_eq!(count(db, "SELECT COUNT(*) FROM user_group_members WHERE group_id = 'g1'").await, 1);
@@ -370,14 +375,13 @@ async fn concurrent_deliveries_and_username_clash_fulfil_once() {
 }
 
 #[tokio::test]
-async fn renewal_of_active_user_carries_remaining_traffic_and_extends_from_old_expiry() {
+async fn renewal_of_active_user_queues_a_period_and_extends_from_old_expiry() {
     let app = shop_app().await;
     let db = &app.db.pool;
     let old_expire = pulse_panel::time::parse(&pulse_panel::time::format(Utc::now() + Duration::days(10))).unwrap();
     let u = existing_user(db, "alice", 100 * GB, 30 * GB, 10 * GB, old_expire).await;
     sqlx::query("INSERT INTO user_groups (id, name, inbound_ids) VALUES ('g2', 'g2', '')").execute(db).await.unwrap();
-    let plan_id =
-        create_plan(&app, json!({ "traffic_limit": 50 * GB, "duration_days": 30, "data_limit_reset_strategy": "week", "user_group_ids": "g2" })).await;
+    let plan_id = create_plan(&app, json!({ "traffic_limit": 50 * GB, "duration_days": 30, "user_group_ids": "g2" })).await;
 
     // 粘贴整条订阅链接也行
     let link = format!("https://panel.example/sub/{}?x=1", u.sub_token);
@@ -398,19 +402,27 @@ async fn renewal_of_active_user_carries_remaining_traffic_and_extends_from_old_e
     assert_eq!(deliver(&app, &ev).await, StatusCode::OK);
     let r = user(db, &u.id).await;
     assert_eq!((r.username.as_str(), r.email.as_str()), ("alice", ""));
-    // 剩余 100-40=60 GB 加上新套餐 50 GB
-    assert_eq!((r.traffic_limit, r.plan_traffic_limit), (110 * GB, 50 * GB));
-    assert_eq!((r.upload_bytes, r.download_bytes, r.used_bytes, r.raw_upload_bytes, r.raw_download_bytes), (0, 0, 0, 0, 0));
+    // 当期还能用：额度和用量不动，新的一期排队
+    assert_eq!((r.traffic_limit, r.used_bytes), (100 * GB, 40 * GB));
+    assert_eq!((r.queued_periods, r.queued_days, r.queued_bytes), (1, 30, 50 * GB));
     assert_eq!(r.expire_at, Some(old_expire + Duration::days(30)));
-    assert_eq!(r.last_traffic_reset_at, Some(old_expire));
-    assert_eq!((r.status.as_str(), r.data_limit_reset_strategy.as_str(), r.current_plan_id.as_str()), ("active", "week", plan_id.as_str()));
-    assert_eq!(count(db, "SELECT COUNT(*) FROM usage_daily").await, 0);
+    assert_eq!((r.status.as_str(), r.data_limit_reset_strategy.as_str(), r.current_plan_id.as_str()), ("active", "no_reset", plan_id.as_str()));
     assert_eq!(count(db, "SELECT COUNT(*) FROM user_group_members WHERE group_id = 'g2'").await, 1);
     assert_eq!(count(db, "SELECT COUNT(*) FROM users WHERE NOT is_admin").await, 1);
 
     // 重投：不再续一次
     assert_eq!(deliver(&app, &ev).await, StatusCode::OK);
     assert_eq!(user(db, &u.id).await, r);
+
+    // 原来的当期结束：开始新的一期，剩余 60 GB 加上 50 GB，到期时间不变
+    assert!(!periods::start_due(db, &u.id, old_expire - Duration::seconds(1)).await.unwrap());
+    assert!(periods::start_due(db, &u.id, old_expire).await.unwrap());
+    let r = user(db, &u.id).await;
+    assert_eq!((r.traffic_limit, r.plan_traffic_limit, r.used_bytes, r.queued_periods), (110 * GB, 50 * GB, 0, 0));
+    assert_eq!(r.expire_at, Some(old_expire + Duration::days(30)));
+    assert_eq!(count(db, "SELECT COUNT(*) FROM usage_daily").await, 0);
+    // 没有排队的了，到期就停
+    assert!(!periods::start_due(db, &u.id, old_expire + Duration::days(31)).await.unwrap());
 }
 
 #[tokio::test]
@@ -424,8 +436,9 @@ async fn renewal_of_expired_over_limit_user_restarts_from_now() {
     let order_id = only_order_id(db, &plan_id).await;
     assert_eq!(deliver(&app, &session_completed(&format!("cs_{order_id}"), &order_id, None)).await, StatusCode::OK);
     let r = user(db, &u.id).await;
-    // 超用的部分不倒扣：剩余按 0 算；两份套餐流量和天数都翻倍
-    assert_eq!((r.traffic_limit, r.plan_traffic_limit, r.used_bytes), (100 * GB, 100 * GB, 0));
+    // 马上开始第一期，第二期排队；超用的部分不倒扣
+    assert_eq!((r.traffic_limit, r.plan_traffic_limit, r.used_bytes), (50 * GB, 50 * GB, 0));
+    assert_eq!((r.queued_periods, r.queued_bytes), (1, 50 * GB));
     assert!(close(r.expire_at.unwrap(), Utc::now() + Duration::days(60)));
     assert!(close(r.last_traffic_reset_at.unwrap(), Utc::now()));
     assert_eq!(r.status, "active");
@@ -656,8 +669,7 @@ async fn subscription_invoices_renew_once_each() {
     assert_eq!(deliver(&app, &cycle).await, StatusCode::OK);
     let r = user(db, &o.user_id).await;
     assert_eq!(r.expire_at, Some(first_expire + Duration::days(30)));
-    assert_eq!(r.last_traffic_reset_at, Some(first_expire));
-    assert_eq!((r.traffic_limit, r.used_bytes), (20 * GB - 1000, 0));
+    assert_eq!((r.traffic_limit, r.used_bytes, r.queued_periods), (10 * GB, 1000, 1));
     assert_eq!(order(db, &order_id).await.last_invoice_id, "in_1");
 
     // 重投同一张账单：不变
@@ -788,4 +800,122 @@ async fn unpaid_orders_expire_and_late_payment_still_fulfils() {
     let o = order(db, &ids[0]).await;
     assert_eq!(o.status, "paid");
     assert!(user(db, &o.user_id).await.username.starts_with("user-"));
+}
+
+// ── 按期发放 ──────────────────────────────────────────────────────
+
+async fn buy(db: &sqlx::PgPool, id: &str, gb: i64, count: i64, now: DateTime<Utc>) {
+    let mut tx = db.begin().await.unwrap();
+    assert!(periods::purchase(&mut tx, id, Purchase { traffic: gb * GB, days: 30, count }, Some("p"), now).await.unwrap());
+    tx.commit().await.unwrap();
+}
+
+async fn spend(db: &sqlx::PgPool, id: &str, gb: i64) {
+    common::record_usage(db, id, (gb * GB, 0), (gb * GB, 0)).await;
+}
+
+/// 买 N 份、每次都尽快用完：总共正好能用 N 份，不多不少。
+#[tokio::test]
+async fn paid_periods_never_grant_more_than_was_bought() {
+    let app = shop_app().await;
+    let db = &app.db.pool;
+    let t0 = pulse_panel::time::parse("2027-01-01T00:00:00Z").unwrap();
+    let u = existing_user(db, "carol", 100 * GB, 0, 0, t0 - Duration::days(1)).await;
+    buy(db, &u.id, 100, 6, t0).await;
+    let mut used = 0;
+    let mut now = t0;
+    loop {
+        let r = user(db, &u.id).await;
+        // 流量没用完不能提前开始
+        assert_eq!(periods::check_early_start(&r, now), Err(periods::Refusal::TrafficLeft));
+        assert!(!periods::start_early(db, &u.id, now, false).await.unwrap());
+        spend(db, &u.id, r.traffic_limit / GB).await;
+        used += r.traffic_limit / GB;
+        now += Duration::days(1);
+        // 同时触发几次也只开始一期
+        let run = || periods::start_early(db, &u.id, now, false);
+        let (a, b, c) = tokio::join!(run(), run(), run());
+        match a.unwrap() as u8 + b.unwrap() as u8 + c.unwrap() as u8 {
+            0 => break,
+            n => assert_eq!(n, 1),
+        }
+        // 当期剩下的天数作废，新的一期从现在起满 30 天
+        assert_eq!(periods::current_end(&user(db, &u.id).await), Some(now + Duration::days(30)));
+    }
+    assert_eq!(used, 600);
+    let r = user(db, &u.id).await;
+    assert_eq!(periods::check_early_start(&r, now), Err(periods::Refusal::NoneQueued));
+    // 流量用完时续费：马上开始，从现在起 30 天
+    buy(db, &u.id, 100, 1, now).await;
+    let r = user(db, &u.id).await;
+    assert_eq!((r.traffic_limit, r.used_bytes, r.queued_periods, r.expire_at), (100 * GB, 0, 0, Some(now + Duration::days(30))));
+}
+
+#[tokio::test]
+async fn leftover_carries_between_periods_but_not_past_the_last() {
+    let app = shop_app().await;
+    let db = &app.db.pool;
+    let t0 = pulse_panel::time::parse("2027-01-01T00:00:00Z").unwrap();
+    let u = existing_user(db, "dave", 0, 0, 0, t0 - Duration::days(1)).await;
+    // 不同套餐混着买，按先后各发各的
+    buy(db, &u.id, 100, 1, t0).await;
+    buy(db, &u.id, 10, 1, t0).await;
+    buy(db, &u.id, 100, 1, t0).await;
+    spend(db, &u.id, 40).await;
+    assert!(periods::start_due(db, &u.id, t0 + Duration::days(30)).await.unwrap());
+    let r = user(db, &u.id).await;
+    assert_eq!((r.traffic_limit, r.queued_periods, r.expire_at), (70 * GB, 1, Some(t0 + Duration::days(90))));
+    assert!(periods::start_due(db, &u.id, t0 + Duration::days(60)).await.unwrap());
+    assert_eq!(user(db, &u.id).await.traffic_limit, 170 * GB);
+    // 最后一期过了再续费：剩下的 170 GB 作废
+    buy(db, &u.id, 100, 1, t0 + Duration::days(91)).await;
+    let r = user(db, &u.id).await;
+    assert_eq!((r.traffic_limit, r.expire_at), (100 * GB, Some(t0 + Duration::days(121))));
+
+    // 面板停了两期：补上时连着开始，流量一次补齐
+    buy(db, &u.id, 100, 3, t0 + Duration::days(92)).await;
+    assert!(periods::start_due(db, &u.id, t0 + Duration::days(155)).await.unwrap());
+    let r = user(db, &u.id).await;
+    assert_eq!((r.traffic_limit, r.queued_periods), (300 * GB, 1));
+    // 管理员把到期时间改到过去：排队的不再开始
+    sqlx::query("UPDATE users SET expire_at = '2027-01-02T00:00:00Z' WHERE id = $1").bind(&u.id).execute(db).await.unwrap();
+    assert!(!periods::start_due(db, &u.id, t0 + Duration::days(200)).await.unwrap());
+}
+
+/// 老用户的剩余天数换成排队的期：到期时间和剩余流量不变，手里剩余流量已抵得上的期不再发。
+#[tokio::test]
+async fn migration_turns_leftover_days_into_periods() {
+    let app = shop_app().await;
+    let db = &app.db.pool;
+    let plan = create_plan(&app, json!({})).await;
+    let now = Utc::now();
+    // (用户, 额度, 已用, 剩余天数, 重置方式, 应排队的期数)
+    let cases = [
+        ("days-only", 100, 48, 725, "no_reset", 24),
+        ("prepaid", 613, 331, 342, "no_reset", 9),
+        ("one-left", 200, 164, 37, "no_reset", 1),
+        ("covered", 484, 139, 73, "no_reset", 0),
+        ("short", 100, 100, 20, "no_reset", 0),
+        ("expired", 100, 0, -40, "no_reset", 0),
+        ("monthly", 100, 0, 300, "month", 0),
+    ];
+    for (name, limit, used, days, strategy, _) in cases {
+        let u = existing_user(db, name, limit * GB, used * GB, 0, now + Duration::days(days) + Duration::hours(1)).await;
+        sqlx::query("UPDATE users SET current_plan_id = $2, data_limit_reset_strategy = $3 WHERE id = $1")
+            .bind(&u.id)
+            .bind(&plan)
+            .bind(strategy)
+            .execute(db)
+            .await
+            .unwrap();
+    }
+    let before = pulse_panel::model::User::list(db).await.unwrap();
+    sqlx::raw_sql("DROP TABLE user_periods").execute(db).await.unwrap();
+    sqlx::raw_sql(include_str!("../migrations/113_user_periods.sql")).execute(db).await.unwrap();
+    for b in before {
+        let a = user(db, &b.id).await;
+        assert_eq!((a.expire_at, a.traffic_limit, a.used_bytes), (b.expire_at, b.traffic_limit, b.used_bytes));
+        let want = cases.iter().find(|c| c.0 == a.username).map_or(0, |c| c.5);
+        assert_eq!((a.queued_periods, a.queued_bytes), (want, want * 100 * GB), "{}", a.username);
+    }
 }

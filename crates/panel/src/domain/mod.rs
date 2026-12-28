@@ -4,6 +4,7 @@
 //! 所以不需要 Go 面板那把全局用户锁。
 
 pub mod groups;
+pub mod periods;
 pub mod users;
 
 /// 逗号分隔的 id 列表（用户组的入站、套餐的用户组等）。

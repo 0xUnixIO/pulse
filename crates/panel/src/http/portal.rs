@@ -13,6 +13,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::domain::periods::{self, Refusal};
 use crate::error::{ApiError, ApiResult};
 use crate::http::JsonBody;
 use crate::http::tickets::{self, Image, Message, Ticket};
@@ -35,7 +36,7 @@ pub fn public_routes() -> Router<AppState> {
         .route("/v1/portal/{token}/hosts", get(hosts))
         .route("/v1/portal/{token}/hosts/exclude", post(exclude_host))
         .route("/v1/portal/{token}/reset-token", post(reset_token))
-        .route("/v1/portal/{token}/reset-traffic", post(reset_traffic))
+        .route("/v1/portal/{token}/next-period", post(next_period))
         .route("/v1/portal/{token}/auto-traffic-reset", post(auto_traffic_reset))
         .route("/v1/portal/{token}/tickets", get(list_tickets).post(create_ticket))
         .route("/v1/portal/{token}/tickets/{id}", get(ticket_detail))
@@ -142,6 +143,10 @@ async fn info(State(state): State<AppState>, Path(token): Path<String>, headers:
         "expire_at": fmt(user.expire_at),
         "next_traffic_reset_at": fmt(crate::domain::users::next_traffic_reset_at(&user)),
         "auto_traffic_reset": user.auto_traffic_reset,
+        // 当期结束的时间；后面还有排队的期时早于 expire_at
+        "period_end": fmt(periods::current_end(&user)),
+        "queued_periods": user.queued_periods,
+        "queued_bytes": user.queued_bytes,
     });
     let anns = crate::http::announcements::for_portal(&state.db).await?;
     if !anns.is_empty() {
@@ -299,33 +304,31 @@ async fn host_exists(state: &AppState, id: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM hosts WHERE id = $1)").bind(id).fetch_one(&state.db).await
 }
 
-// ── 流量重置 ────────────────────────────────────────────────────
+// ── 开始下一期 ──────────────────────────────────────────────────
 
-/// 不能自助重置的原因，给用户看的提示。
-fn reset_refusal(reason: &str) -> &'static str {
-    match reason {
-        "traffic reset not allowed: status not active" => "当前账户状态无法自助重置流量",
-        "traffic reset not allowed: no traffic used" => "当前没有可重置的流量",
-        "traffic reset not allowed: permanent account" => "永久有效账户无法自助重置流量",
-        "traffic reset not allowed: remaining validity too short" => "剩余有效期不足 30 天，无法自助重置流量",
-        _ => "当前无法重置流量",
+fn refusal_text(r: Refusal) -> &'static str {
+    match r {
+        Refusal::Disabled => "账户已停用，不能开始下一期",
+        Refusal::Expired => "账户已到期，请续费",
+        Refusal::TrafficLeft => "本期流量还没用完，用完后才能提前开始下一期",
+        Refusal::NoneQueued => "没有待开始的下一期，请续费",
     }
 }
 
-/// 用 30 天有效期换一次流量清零。
-async fn reset_traffic(State(state): State<AppState>, Path(token): Path<String>) -> ApiResult<Json<Value>> {
+/// 流量用完时提前开始下一期，当期剩下的天数作废。
+async fn next_period(State(state): State<AppState>, Path(token): Path<String>) -> ApiResult<Json<Value>> {
     let user = portal_user(&state, &token).await?;
     let now = Utc::now();
-    user.check_traffic_reset(now).map_err(|r| ApiError::bad(reset_refusal(r)))?;
-    // 条件在 UPDATE 里再判断一次；不成立说明刚才这段时间里账户变了。
-    if !crate::domain::users::reset_for_validity(&state.db, &user.id, now).await? {
+    periods::check_early_start(&user, now).map_err(|r| ApiError::bad(refusal_text(r)))?;
+    // 锁住用户后再判断一次；不成立说明刚才这段时间里账户变了
+    if !periods::start_early(&state.db, &user.id, now, false).await? {
         return Err(ApiError::Conflict("账户状态已变化，请刷新后重试".into()));
     }
     state.nodes_changed();
     Ok(Json(json!({ "ok": true })))
 }
 
-/// 「流量用尽自动重置」开关。打开时若已超流量且满足条件，立即重置一次，不必等下一轮用量入账。
+/// 「流量用完自动开始下一期」开关。打开时若已用完，立即开始，不必等下一轮用量入账。
 async fn auto_traffic_reset(State(state): State<AppState>, Path(token): Path<String>, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
     let user = portal_user(&state, &token).await?;
     #[derive(Deserialize)]
@@ -334,11 +337,11 @@ async fn auto_traffic_reset(State(state): State<AppState>, Path(token): Path<Str
     }
     let enabled = serde_json::from_slice::<Body>(&body).ok().and_then(|b| b.enabled).ok_or_else(|| ApiError::bad("enabled is required"))?;
     sqlx::query("UPDATE users SET auto_traffic_reset = $2 WHERE id = $1").bind(&user.id).bind(enabled).execute(&state.db).await?;
-    let reset = enabled && crate::domain::users::auto_reset_if_limited(&state.db, &user.id, Utc::now()).await?;
-    if reset {
+    let started = enabled && periods::start_early(&state.db, &user.id, Utc::now(), true).await?;
+    if started {
         state.nodes_changed();
     }
-    Ok(Json(json!({ "ok": true, "auto_traffic_reset": enabled, "reset": reset })))
+    Ok(Json(json!({ "ok": true, "auto_traffic_reset": enabled, "started": started })))
 }
 
 // ── 工单 ────────────────────────────────────────────────────────
@@ -430,13 +433,5 @@ mod tests {
         h.insert("x-forwarded-proto", "https".parse().unwrap());
         h.insert("x-forwarded-host", "a.example.com".parse().unwrap());
         assert_eq!(sub_url(&h, "abc"), "https://a.example.com/sub/abc");
-    }
-
-    #[test]
-    fn refusal_messages() {
-        let u = User { status: "disabled".into(), ..Default::default() };
-        assert_eq!(reset_refusal(u.check_traffic_reset(Utc::now()).unwrap_err()), "当前账户状态无法自助重置流量");
-        let u = User { status: "active".into(), upload_bytes: 1, ..Default::default() };
-        assert_eq!(reset_refusal(u.check_traffic_reset(Utc::now()).unwrap_err()), "永久有效账户无法自助重置流量");
     }
 }

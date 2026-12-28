@@ -290,8 +290,13 @@ function Overview({
           <p className="text-sm text-muted-foreground">
             {next ? `下次按周期重置：${formatDate(next)}` : "不按周期重置"}
             {stacked ? `，届时额度恢复为 ${formatBytes(user.plan_traffic_limit_bytes)}` : ""}
-            {user.auto_traffic_reset ? "。流量用完会自动重置（扣 30 天有效期）" : ""}
           </p>
+          {user.queued_periods > 0 ? (
+            <p className="text-sm text-muted-foreground">
+              还有 {user.queued_periods} 期待开始，共 {user.queued_bytes > 0 ? formatBytes(user.queued_bytes) : "不限流量"}、{user.queued_days} 天
+              {user.auto_traffic_reset ? "，流量用完自动开始" : ""}
+            </p>
+          ) : null}
         </CardContent>
       </Card>
 

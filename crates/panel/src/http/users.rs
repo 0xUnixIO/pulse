@@ -285,9 +285,9 @@ async fn update(State(state): State<AppState>, Path(id): Path<String>, JsonBody(
     }
     tx.commit().await?;
 
-    // 刚打开自动重置时若已用完流量，立即用有效期换流量，不用等下一次用量入账
-    let auto_reset = req.auto_traffic_reset == Some(true) && domain::users::auto_reset_if_limited(&state.db, &id, Utc::now()).await?;
-    if !req.status.is_empty() || req.expire_at.is_some() || traffic_limit.is_some() || inbounds_changed || auto_reset {
+    // 刚打开「用完自动开始下一期」时若已用完流量，立即开始，不用等下一次用量入账
+    let started = req.auto_traffic_reset == Some(true) && domain::periods::start_early(&state.db, &id, Utc::now(), true).await?;
+    if !req.status.is_empty() || req.expire_at.is_some() || traffic_limit.is_some() || inbounds_changed || started {
         state.nodes_changed();
     }
     let user = User::get(&state.db, &id).await?.ok_or_else(user_not_found)?;

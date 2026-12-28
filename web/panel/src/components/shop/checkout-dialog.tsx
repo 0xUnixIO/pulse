@@ -236,7 +236,7 @@ function CheckoutForm({
               <FieldDescription id="checkout-qty-desc">
                 {units > 1
                   ? `共 ${trafficText(plan.traffic_limit, units)}，${durationText(plan.duration_days, units)}。`
-                  : `买多份时流量和时长按份数累加，最多 ${max} 份。`}
+                  : `每份是单独的一期，用完或到期后接着下一期，最多 ${max} 份。`}
               </FieldDescription>
             )}
           </Field>
@@ -245,7 +245,7 @@ function CheckoutForm({
             <p className="text-sm text-pretty text-muted-foreground">
               续费后：
               {plan.duration_days > 0 ? `到期时间在原来的基础上顺延 ${durationText(plan.duration_days, units)}；` : "账户变为长期有效；"}
-              {plan.traffic_limit > 0 ? `没用完的流量保留，再加上 ${trafficText(plan.traffic_limit, units)}。` : "流量不再限制。"}
+              {plan.traffic_limit > 0 ? `新买的流量在本期到期后到账，没用完的会带过去；如果流量已用完或账户已到期，付款后马上到账。` : "流量不再限制。"}
             </p>
           ) : null}
 

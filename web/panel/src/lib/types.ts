@@ -192,7 +192,6 @@ export interface Plan {
   stripe_price_id: string;
   traffic_limit: number;
   duration_days: number;
-  data_limit_reset_strategy: ResetStrategy;
   user_group_ids: string;
   sort_order: number;
   enabled: boolean;

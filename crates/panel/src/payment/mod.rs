@@ -50,45 +50,24 @@ pub async fn renewal_only(db: impl PgExecutor<'_>) -> sqlx::Result<bool> {
     Ok(settings::get_or_empty(db, SETTING_RENEWAL_ONLY).await? == "true")
 }
 
-/// 一笔订单实际发放的流量和天数：买多份等于连续买多次，流量和有效期按份数累计。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Grant {
-    pub traffic_limit: i64,
-    pub duration_days: i64,
-}
-
-/// 与 Go 的 `scalePlanForQuantity` 相同，连天数上限（按纳秒计不溢出）也一样。
-pub fn scale_plan(traffic_limit: i64, duration_days: i64, quantity: i64) -> Result<Grant, String> {
+/// 份数是否在范围内、流量和天数按份数累计会不会溢出（天数按纳秒计）。
+pub fn check_quantity(traffic_limit: i64, duration_days: i64, quantity: i64) -> Result<(), String> {
     if !(1..=MAX_QUANTITY).contains(&quantity) {
         return Err(format!("quantity must be between 1 and {MAX_QUANTITY}"));
     }
-    let traffic_limit = if traffic_limit > 0 {
-        traffic_limit.checked_mul(quantity).ok_or_else(|| format!("traffic limit is too large for quantity {quantity}"))?
-    } else {
-        traffic_limit
-    };
+    if traffic_limit.checked_mul(quantity).is_none() {
+        return Err(format!("traffic limit is too large for quantity {quantity}"));
+    }
     const MAX_DAYS: i64 = i64::MAX / (24 * 3600 * 1_000_000_000);
-    let duration_days = if duration_days > 0 {
-        if duration_days > MAX_DAYS / quantity {
-            return Err(format!("duration is too large for quantity {quantity}"));
-        }
-        duration_days * quantity
-    } else {
-        duration_days
-    };
-    Ok(Grant { traffic_limit, duration_days })
+    if duration_days > MAX_DAYS / quantity {
+        return Err(format!("duration is too large for quantity {quantity}"));
+    }
+    Ok(())
 }
 
-/// 续费后的到期时间和流量周期起点：没过期的接着旧到期时间算，已过期或不限期的从现在算。
-/// 天数为 0 的套餐（商店里显示“永久”）续完不限期。
-pub fn renewal_times(current_expire: Option<DateTime<Utc>>, days: i64, now: DateTime<Utc>) -> (Option<DateTime<Utc>>, DateTime<Utc>) {
-    let anchor = current_expire.filter(|e| *e > now).unwrap_or(now);
-    (expire_after(anchor, days), anchor)
-}
-
-/// 新用户的到期时间；天数为 0 时不限期。
+/// 从 `start` 起 `days` 天后的到期时间；天数为 0 时不限期。
 pub fn expire_after(start: DateTime<Utc>, days: i64) -> Option<DateTime<Utc>> {
-    // scale_plan 已把天数限制在不会溢出的范围内
+    // check_quantity 已把一单的天数限制在不会溢出的范围内
     (days > 0).then(|| TimeDelta::try_days(days).and_then(|d| start.checked_add_signed(d)).unwrap_or(DateTime::<Utc>::MAX_UTC))
 }
 
@@ -203,33 +182,21 @@ mod tests {
     }
 
     #[test]
-    fn renewal_keeps_unexpired_anchor_and_restarts_expired() {
+    fn expiry() {
         let now = t("2026-07-26T12:00:00Z");
-        // 未过期：接着旧到期时间算
-        let (exp, anchor) = renewal_times(Some(t("2026-08-01T12:00:00Z")), 60, now);
-        assert_eq!(anchor, t("2026-08-01T12:00:00Z"));
-        assert_eq!(exp, Some(t("2026-09-30T12:00:00Z")));
-        // 已过期：从现在算
-        let (exp, anchor) = renewal_times(Some(t("2026-07-25T12:00:00Z")), 30, now);
-        assert_eq!(anchor, now);
-        assert_eq!(exp, Some(t("2026-08-25T12:00:00Z")));
-        // 不限期账户买了有期限的套餐：从现在开始算
-        let (exp, anchor) = renewal_times(None, 30, now);
-        assert_eq!((exp, anchor), (Some(t("2026-08-25T12:00:00Z")), now));
-        // “永久”套餐
-        assert_eq!(renewal_times(Some(t("2026-08-01T12:00:00Z")), 0, now), (None, t("2026-08-01T12:00:00Z")));
+        assert_eq!(expire_after(now, 30), Some(t("2026-08-25T12:00:00Z")));
         assert_eq!(expire_after(now, 0), None);
     }
 
     #[test]
-    fn scale_plan_like_go() {
-        assert_eq!(scale_plan(100 * 1024, 30, 3), Ok(Grant { traffic_limit: 300 * 1024, duration_days: 90 }));
-        assert_eq!(scale_plan(0, 0, 5), Ok(Grant { traffic_limit: 0, duration_days: 0 }));
-        assert_eq!(scale_plan(1, 1, 0).unwrap_err(), "quantity must be between 1 and 99");
-        assert!(scale_plan(1, 1, 100).is_err());
-        assert_eq!(scale_plan(i64::MAX / 2, 1, 3).unwrap_err(), "traffic limit is too large for quantity 3");
-        assert_eq!(scale_plan(1, 106_751, 2).unwrap_err(), "duration is too large for quantity 2");
-        assert!(scale_plan(1, 106_751, 1).is_ok());
+    fn quantity_limits() {
+        assert_eq!(check_quantity(100 * 1024, 30, 3), Ok(()));
+        assert_eq!(check_quantity(0, 0, 5), Ok(()));
+        assert_eq!(check_quantity(1, 1, 0).unwrap_err(), "quantity must be between 1 and 99");
+        assert!(check_quantity(1, 1, 100).is_err());
+        assert_eq!(check_quantity(i64::MAX / 2, 1, 3).unwrap_err(), "traffic limit is too large for quantity 3");
+        assert_eq!(check_quantity(1, 106_751, 2).unwrap_err(), "duration is too large for quantity 2");
+        assert!(check_quantity(1, 106_751, 1).is_ok());
     }
 
     #[test]

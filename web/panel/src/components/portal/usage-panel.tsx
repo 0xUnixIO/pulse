@@ -95,7 +95,7 @@ function DailyCard({ daily, day, onDayChange }: { daily: Resource<DailyUsage[]> 
                 <BarChart3Icon />
               </EmptyMedia>
               <EmptyTitle>最近 7 天没有用量</EmptyTitle>
-              <EmptyDescription>重置流量或续费后，之前的每日记录会清空。</EmptyDescription>
+              <EmptyDescription>开始新的一期或重置流量后，之前的每日记录会清空。</EmptyDescription>
             </EmptyHeader>
           </Empty>
         ) : (
@@ -178,7 +178,7 @@ function NodesCard({ nodes, day, onDayChange }: { nodes: Resource<NodeUsage[]> }
       <CardHeader>
         <CardTitle>按服务器</CardTitle>
         <CardDescription>
-          {day ? `${day}（UTC）` : "本期（上次重置以来）"}每台服务器的流量。实际流量是服务器网卡实测的上传加下载；计费流量是实际流量乘线路倍率，计入你的额度。
+          {day ? `${day}（UTC）` : "本期"}每台服务器的流量。实际流量是服务器网卡实测的上传加下载；计费流量是实际流量乘线路倍率，计入你的额度。
         </CardDescription>
         {day ? (
           <CardAction>
