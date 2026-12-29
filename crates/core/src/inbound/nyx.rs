@@ -1,6 +1,6 @@
 //! Nyx 入站：TLS 已由入口层终止，这里绑定 TLS Exporter、校验动态 HTTP 凭证并复用多路流。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -11,8 +11,10 @@ use std::time::Duration;
 use bytes::{Buf, Bytes, BytesMut};
 use pulse_api::report::{Network, Outcome};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
 use tunnel_proto::addr::{self, SOCKS};
 use tunnel_proto::anytls::HEADER;
 use tunnel_proto::nyx::session::{NyxSession, NyxWriter};
@@ -86,37 +88,168 @@ where
     nic::assign(owner, &account.counters.nic);
 
     let (mut reader, writer) = session.into_split();
-    let writer = Arc::new(Mutex::new(writer));
-    let mut streams: HashMap<u32, mpsc::Sender<Bytes>> = HashMap::new();
-    let ended = account.ended_for_session();
-    tokio::pin!(ended);
-
-    loop {
-        tokio::select! {
-            _ = &mut ended => break,
-            res = reader.recv() => match res {
-                Ok(frame) => {
-                    let sid = frame.stream_id;
-                    if frame.flags == FLAG_FIN {
-                        streams.remove(&sid);
-                        continue;
-                    }
-                    if let Some(tx) = streams.get(&sid) {
-                        if !frame.payload.is_empty() && tx.send(Bytes::copy_from_slice(frame.payload)).await.is_err() {
-                            streams.remove(&sid);
-                        }
-                    } else {
-                        let (tx, rx) = mpsc::channel(64);
-                        if !frame.payload.is_empty() {
-                            let _ = tx.send(Bytes::copy_from_slice(frame.payload)).await;
-                        }
-                        streams.insert(sid, tx);
-                        tokio::spawn(handle_stream(sid, rx, writer.clone(), account.clone(), source, shared.clone()));
-                    }
+    let tx = NyxTx { writer: Arc::new(Mutex::new(writer)), dead: CancellationToken::new() };
+    let mut streams = Streams::default();
+    let read = async {
+        while let Ok(frame) = reader.recv().await {
+            let sid = frame.stream_id;
+            if frame.flags == FLAG_FIN {
+                streams.close(sid);
+                continue;
+            }
+            let data = Bytes::copy_from_slice(frame.payload);
+            if streams.open.contains_key(&sid) {
+                streams.push(sid, data).await;
+            } else if !streams.closed.contains(&sid) {
+                if !streams.has_room() {
+                    streams.close(sid);
+                    let tx = tx.clone();
+                    tokio::spawn(async move { tx.fin(sid).await });
+                    continue;
                 }
-                Err(_) => break,
+                let (to, rx) = mpsc::channel(STREAM_QUEUE);
+                let reset = CancellationToken::new();
+                streams.open.insert(sid, Entry { tx: to, reset: reset.clone() });
+                streams.push(sid, data).await;
+                let (tx, account, shared) = (tx.clone(), account.clone(), shared.clone());
+                tokio::spawn(async move {
+                    let sink = NyxStreamSink { id: sid, tx: tx.clone() };
+                    tokio::select! {
+                        _ = handle_stream(sink, rx, account, source, shared) => {}
+                        _ = reset.cancelled() => tx.fin(sid).await,
+                    }
+                });
+            }
+            // 流已经结束、数据还在路上：丢掉，不能当成新流的目标地址
+        }
+    };
+    tokio::select! {
+        _ = account.ended_for_session() => {}
+        _ = tx.dead.cancelled() => {}
+        _ = read => {}
+    }
+}
+
+/// 每条流最多积压多少块上行数据。
+const STREAM_QUEUE: usize = 64;
+/// 协议没有单流流量控制，积压满了只能停下来等，同一连接上的其他流也跟着等。
+/// 还有别的流时，这么久一块都不消化就重置它；只有它一条时多等一会儿。
+const STALL_SHARED: Duration = Duration::from_secs(5);
+const STALL_ALONE: Duration = Duration::from_secs(30);
+/// 单次写连接的时限，防止对端不收数据时一直占着。
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_STREAMS: usize = 1024;
+/// 记住多少条刚结束的流。迟到的数据只会在一个往返左右内到达。
+const REMEMBER_CLOSED: usize = 4096;
+
+struct Entry {
+    tx: mpsc::Sender<Bytes>,
+    reset: CancellationToken,
+}
+
+/// 一条连接上的流。只有读循环访问，所以不需要锁。
+#[derive(Default)]
+struct Streams {
+    open: HashMap<u32, Entry>,
+    closed: HashSet<u32>,
+    closed_order: VecDeque<u32>,
+}
+
+impl Streams {
+    fn close(&mut self, id: u32) {
+        self.open.remove(&id);
+        if self.closed.insert(id) {
+            self.closed_order.push_back(id);
+            if self.closed_order.len() > REMEMBER_CLOSED
+                && let Some(old) = self.closed_order.pop_front()
+            {
+                self.closed.remove(&old);
             }
         }
+    }
+
+    /// 清掉节点这边已经结束的流：客户端不一定会再回结束帧。
+    fn sweep(&mut self) {
+        let ended: Vec<u32> = self.open.iter().filter(|(_, e)| e.tx.is_closed()).map(|(&id, _)| id).collect();
+        for id in ended {
+            self.close(id);
+        }
+    }
+
+    fn has_room(&mut self) -> bool {
+        if self.open.len() >= MAX_STREAMS {
+            self.sweep();
+        }
+        self.open.len() < MAX_STREAMS
+    }
+
+    async fn push(&mut self, id: u32, data: Bytes) {
+        let Some(e) = self.open.get(&id) else { return };
+        if data.is_empty() {
+            return;
+        }
+        let data = match e.tx.try_send(data) {
+            Ok(()) => return,
+            Err(TrySendError::Closed(_)) => return self.close(id),
+            Err(TrySendError::Full(data)) => data,
+        };
+        self.sweep();
+        let patience = if self.open.len() <= 1 { STALL_ALONE } else { STALL_SHARED };
+        let Some(e) = self.open.get(&id) else { return };
+        match timeout(patience, e.tx.send(data)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => self.close(id),
+            Err(_) => {
+                e.reset.cancel();
+                self.close(id);
+            }
+        }
+    }
+}
+
+/// 连接的下行方向，各条流共用。
+struct NyxTx<W> {
+    writer: Arc<Mutex<NyxWriter<W>>>,
+    /// 写超时或出错，整条连接作废。
+    dead: CancellationToken,
+}
+
+impl<W> Clone for NyxTx<W> {
+    fn clone(&self) -> Self {
+        Self { writer: self.writer.clone(), dead: self.dead.clone() }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> NyxTx<W> {
+    async fn data(&self, id: u32, data: &[u8]) -> io::Result<()> {
+        self.write(id, Some(data)).await
+    }
+
+    async fn fin(&self, id: u32) {
+        let _ = self.write(id, None).await;
+    }
+
+    async fn write(&self, id: u32, data: Option<&[u8]>) -> io::Result<()> {
+        let mut w = self.writer.lock().await;
+        if self.dead.is_cancelled() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let done = timeout(WRITE_TIMEOUT, async {
+            match data {
+                Some(d) => w.send_data(id, d).await?,
+                None => w.send_fin(id).await?,
+            }
+            w.flush().await
+        })
+        .await;
+        let done = match done {
+            Ok(r) => r.map_err(io::Error::other),
+            Err(_) => Err(io::ErrorKind::TimedOut.into()),
+        };
+        if done.is_err() {
+            self.dead.cancel();
+        }
+        done
     }
 }
 
@@ -151,35 +284,23 @@ impl AsyncRead for NyxStreamIo {
 
 struct NyxStreamSink<W> {
     id: u32,
-    writer: Arc<Mutex<NyxWriter<W>>>,
+    tx: NyxTx<W>,
 }
 
 impl<W: AsyncWrite + Unpin + Send> StreamSink for NyxStreamSink<W> {
     async fn send_prefixed(&self, buf: &mut [u8]) -> io::Result<()> {
-        let mut w = self.writer.lock().await;
-        w.send_data(self.id, &buf[HEADER..]).await.map_err(io::Error::other)?;
-        w.flush().await.map_err(io::Error::other)
+        self.tx.data(self.id, &buf[HEADER..]).await
     }
 
     async fn finish(&self) {
-        let mut w = self.writer.lock().await;
-        if w.send_fin(self.id).await.is_ok() {
-            let _ = w.flush().await;
-        }
+        self.tx.fin(self.id).await
     }
 }
 
-async fn handle_stream<W>(
-    stream_id: u32,
-    rx: mpsc::Receiver<Bytes>,
-    writer: Arc<Mutex<NyxWriter<W>>>,
-    account: Arc<Account>,
-    source: SocketAddr,
-    shared: Arc<Shared>,
-) where
+async fn handle_stream<W>(sink: NyxStreamSink<W>, rx: mpsc::Receiver<Bytes>, account: Arc<Account>, source: SocketAddr, shared: Arc<Shared>)
+where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let sink = NyxStreamSink { id: stream_id, writer };
     let mut stream_rx = NyxStreamIo { rx, pending: Bytes::new(), eof: false };
     let target = match timeout(Duration::from_secs(10), addr::read(&mut stream_rx, SOCKS)).await {
         Ok(Ok(t)) => t,
@@ -229,7 +350,8 @@ async fn handle_stream<W>(
                 Ok(Ok(0)) | Err(_) => break,
                 Ok(Ok(n)) => {
                     lease.charge(Dir::Up, n).await;
-                    if tokio::io::AsyncWriteExt::write_all(&mut up_w, &buf[..n]).await.is_err() {
+                    // 目标一直不收，连接断了之后也不能永远等下去
+                    if !matches!(timeout(shared.idle(), tokio::io::AsyncWriteExt::write_all(&mut up_w, &buf[..n])).await, Ok(Ok(()))) {
                         break;
                     }
                 }
@@ -246,8 +368,7 @@ async fn handle_stream<W>(
                 Ok(Ok(0)) | Err(_) => break,
                 Ok(Ok(n)) => {
                     lease.charge(Dir::Down, n).await;
-                    let mut w = sink.writer.lock().await;
-                    if w.send_data(stream_id, &buf[..n]).await.is_err() || w.flush().await.is_err() {
+                    if sink.tx.data(sink.id, &buf[..n]).await.is_err() {
                         break;
                     }
                 }
@@ -268,5 +389,71 @@ fn outcome(e: &DialError) -> Outcome {
     match e {
         DialError::Blocked => Outcome::Blocked,
         _ => Outcome::Failed(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    fn open(s: &mut Streams, id: u32) -> (mpsc::Receiver<Bytes>, CancellationToken) {
+        let (tx, rx) = mpsc::channel(STREAM_QUEUE);
+        let reset = CancellationToken::new();
+        s.open.insert(id, Entry { tx, reset: reset.clone() });
+        (rx, reset)
+    }
+
+    async fn fill(s: &mut Streams, id: u32) {
+        for _ in 0..STREAM_QUEUE {
+            s.push(id, Bytes::from_static(b"x")).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_stream_is_reset_sooner_when_others_wait() {
+        for (others, patience) in [(false, STALL_ALONE), (true, STALL_SHARED)] {
+            let mut s = Streams::default();
+            let (_rx, reset) = open(&mut s, 1);
+            let _other = others.then(|| open(&mut s, 2));
+            fill(&mut s, 1).await;
+            let begin = Instant::now();
+            s.push(1, Bytes::from_static(b"x")).await;
+            assert_eq!(begin.elapsed().as_secs(), patience.as_secs());
+            assert!(reset.is_cancelled() && s.closed.contains(&1) && !s.open.contains_key(&1));
+            assert_eq!(s.open.contains_key(&2), others);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_stream_that_moves_is_kept() {
+        let mut s = Streams::default();
+        let (mut rx, reset) = open(&mut s, 1);
+        fill(&mut s, 1).await;
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(20)).await;
+                if rx.recv().await.is_none() {
+                    break;
+                }
+            }
+        });
+        for _ in 0..10 {
+            s.push(1, Bytes::from_static(b"x")).await;
+        }
+        assert!(!reset.is_cancelled() && s.open.contains_key(&1));
+    }
+
+    #[test]
+    fn ended_streams_make_room_and_are_remembered_for_a_while() {
+        let mut s = Streams::default();
+        let mut live: Vec<_> = (0..MAX_STREAMS as u32).map(|id| open(&mut s, id)).collect();
+        assert!(!s.has_room());
+        live.remove(0);
+        assert!(s.has_room() && s.closed.contains(&0));
+        for id in 0..REMEMBER_CLOSED as u32 + 10 {
+            s.close(1_000_000 + id);
+        }
+        assert_eq!((s.closed.len(), s.closed_order.len()), (REMEMBER_CLOSED, REMEMBER_CLOSED));
     }
 }
