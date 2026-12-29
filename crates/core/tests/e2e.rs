@@ -1127,3 +1127,81 @@ async fn closing_a_download_mid_write_keeps_the_connection() {
     }
     assert_eq!(got, b"still here");
 }
+
+type NyxHalves = (
+    tunnel_proto::nyx::session::NyxReader<tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>>,
+    tunnel_proto::nyx::session::NyxWriter<tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>>,
+);
+
+async fn nyx_login(env: &Env) -> NyxHalves {
+    use tunnel_proto::nyx::{HandshakeConfig, PaddingPolicy, session::NyxSession};
+    let port = free_port();
+    let mut cfg = anytls_config(port, &[("alice", "pw")]);
+    cfg.inbounds[0].protocol = Protocol::Nyx { header_name: None };
+    cfg.listeners[0].kind = ListenerKind::Tls { routes: vec![Route { sni: vec![SNI.into()], action: Action::Nyx { inbound: "at".into() } }], default: None };
+    env.core.apply(&cfg).unwrap();
+    let tls = tls_connect(env, port, SNI).await;
+    let mut ex = [0u8; 32];
+    tls.get_ref().1.export_keying_material(&mut ex, b"EXPORTER-nyx-channel-binding", None).unwrap();
+    let hs = HandshakeConfig { host: SNI, path: "/api/v1/events", header_name: "X-Request-Id" };
+    NyxSession::connect(tls, b"pw", &ex, &hs, PaddingPolicy::default()).await.unwrap().into_split()
+}
+
+/// 一条流的目标不再收数据，只断开这一条，同一连接上的其他流照常。
+#[tokio::test]
+async fn nyx_stuck_upload_does_not_block_other_streams() {
+    use tunnel_proto::nyx::FLAG_FIN;
+    let env = env(false);
+    let echo = echo_tcp().await;
+    let stuck = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stuck_addr = stuck.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _held = stuck.accept().await.unwrap();
+        std::future::pending::<()>().await
+    });
+    let (mut r, mut w) = nyx_login(&env).await;
+    w.send_data(3, &[&socks_addr(echo)[..], b"hi"].concat()).await.unwrap();
+    w.send_data(1, &socks_addr(stuck_addr)).await.unwrap();
+    w.flush().await.unwrap();
+    assert_eq!(timeout(T, r.recv()).await.unwrap().unwrap().payload, b"hi");
+    tokio::spawn(async move {
+        let big = vec![1u8; 16384];
+        for _ in 0..1280 {
+            w.send_data(1, &big).await.unwrap();
+        }
+        w.send_data(3, b"yo").await.unwrap();
+        w.flush().await.unwrap();
+        std::future::pending::<()>().await
+    });
+    let (mut reset, mut echoed) = (false, false);
+    timeout(Duration::from_secs(15), async {
+        while !(reset && echoed) {
+            let f = r.recv().await.unwrap();
+            reset |= f.stream_id == 1 && f.flags == FLAG_FIN;
+            echoed |= f.stream_id == 3 && f.payload == b"yo";
+        }
+    })
+    .await
+    .expect("一条流堵住，其他流也不通了");
+}
+
+/// 流结束后还在路上的数据不能被当成新流，否则节点会去连数据里碰巧像地址的地方。
+#[tokio::test]
+async fn nyx_late_data_does_not_open_a_connection() {
+    let env = env(false);
+    let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone_addr = gone.local_addr().unwrap();
+    tokio::spawn(async move { drop(gone.accept().await.unwrap()) });
+    let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let late = socks_addr(other.local_addr().unwrap());
+    let (_r, mut w) = nyx_login(&env).await;
+    w.send_data(1, &socks_addr(gone_addr)).await.unwrap();
+    w.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for _ in 0..6 {
+        w.send_data(1, &late).await.unwrap();
+        w.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(timeout(Duration::from_secs(1), other.accept()).await.is_err(), "迟到的数据被当成了新流");
+}
